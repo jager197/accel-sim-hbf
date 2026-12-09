@@ -29,6 +29,8 @@ memory_config make_config() {
   cfg.hbf_pages_per_block = 4;
   cfg.hbf_size = 4096ull * 4 * 64;
   cfg.hbf_media_mode = 0;
+  cfg.hbf_write_timeout_policy = 1;
+  cfg.hbf_route_all = false;
   cfg.hbf_blocks_per_zone = 64;
   cfg.hbf_zone_remap_enabled = false;
   cfg.hbf_zone_remap_threshold = 100;
@@ -123,7 +125,6 @@ void test_never_written_pages_have_unique_nonallocating_identity() {
     hbf_phys_addr_t phys = ftl.translate(logical_page, false);
     assert(valid(phys));
     assert(phys.subarray == 0);
-    assert((phys.block & (1u << 31)) != 0);
     assert(identities
                .insert(std::make_tuple(phys.subarray, phys.block, phys.page))
                .second);
@@ -145,14 +146,14 @@ void test_never_written_pages_have_unique_nonallocating_identity() {
   assert(usage.subarrays_used == 0);
   assert(usage.histogram[0] == 1);
 
-  // Real allocations occupy the low block-id namespace and cannot alias a
-  // never-written page's stable identity.
+  // Zone mapping is deterministic: the identity a read observes is the same
+  // physical location a later write to that page uses, with no allocation.
   hbf_phys_addr_t pseudo = ftl.translate(3, false);
   hbf_phys_addr_t written = ftl.translate(3, true);
   assert(valid(written));
-  assert((written.block & (1u << 31)) == 0);
-  assert(!same_phys(pseudo, written));
+  assert(same_phys(pseudo, written));
   assert(same_phys(ftl.translate(3, false), written));
+  assert(ftl.page_mapping_entries() == 0);
 }
 
 void test_writes_keep_per_subarray_active_blocks() {
@@ -197,6 +198,7 @@ void test_failed_overwrite_preserves_old_mapping() {
   cfg.hbf_num_subarrays = 1;
   cfg.hbf_pages_per_block = 1;
   cfg.hbf_size = cfg.hbf_page_size;  // exactly one physical block
+  cfg.hbf_media_mode = 1;            // page-level overwrite semantics (SSD)
   hbf_ftl_t ftl(&cfg);
 
   hbf_phys_addr_t original = ftl.translate(0, true);
@@ -298,10 +300,100 @@ void test_explicit_placement_requires_every_requested_page() {
   assert(unlink(path.c_str()) == 0);
 }
 
+void test_ocp_zone_mapping_and_swap() {
+  memory_config cfg = make_config();
+  cfg.hbf_num_channels = 2;
+  cfg.hbf_num_subarrays = 4;  // 2 subarrays per channel
+  cfg.hbf_pages_per_block = 4;
+  cfg.hbf_blocks_per_zone = 2;  // 16 pages per zone per channel
+  cfg.hbf_size = 96ull * cfg.hbf_page_size;  // 3 zones per channel
+  hbf_ftl_t ftl(&cfg);
+
+  assert(ftl.is_zone_mapped());
+  assert(ftl.zone_count(0) == 3 && ftl.zone_count(1) == 3);
+  assert(ftl.pages_per_zone(0) == 16);
+
+  // Fill logical zone 0 of channel 0 (even logical pages, local 0..15).
+  std::set<std::tuple<unsigned, unsigned, unsigned>> identities;
+  hbf_phys_addr_t before[16];
+  for (unsigned local = 0; local < 16; ++local) {
+    hbf_phys_addr_t p = ftl.translate(2ull * local, true);
+    assert(valid(p));
+    assert(p.subarray < 2);  // channel 0 owns subarrays [0,2)
+    assert(p.subarray == local % 2);  // 4 KiB pages stripe across subarrays
+    assert(identities.insert(std::make_tuple(p.subarray, p.block, p.page))
+               .second);
+    before[local] = p;
+  }
+  // No page-level table exists; zone SRAM is tiny.
+  assert(ftl.page_mapping_entries() == 0);
+  assert(ftl.get_usage().logical_pages == 16);
+  assert(ftl.zone_mapping_sram_bytes() == 6 * 4);
+
+  // Reads stay page-granular and do not allocate.
+  hbf_phys_addr_t r = ftl.translate(2ull * 5, false);
+  assert(same_phys(r, before[5]));
+
+  // A zone with live pages cannot be swapped (host must invalidate first).
+  assert(!ftl.swap_zones(0, 0, 1));
+  assert(ftl.resolve_physical_zone(0, 0) == 0);
+
+  ftl.invalidate_zone(0, 0);
+  assert(ftl.get_usage().logical_pages == 0);
+  ftl.mark_block_erased(0, 0);  // one physical erase of zone 0, block 0
+  assert(ftl.physical_zone_pec(0, 0) == 1);
+
+  assert(ftl.swap_zones(0, 0, 1));
+  assert(ftl.resolve_physical_zone(0, 0) == 1);
+  assert(ftl.resolve_physical_zone(0, 1) == 0);
+  // Wear stays with the physical zone, not the logical one.
+  assert(ftl.physical_zone_pec(0, 0) == 1);
+  assert(ftl.physical_zone_pec(0, 1) == 0);
+
+  // Logical zone 0 now lands in physical zone 1 with identical intra-zone
+  // offsets (subarray and page unchanged, block shifted by one zone).
+  for (unsigned local = 0; local < 16; ++local) {
+    hbf_phys_addr_t after = ftl.translate(2ull * local, false);
+    assert(after.subarray == before[local].subarray);
+    assert(after.page == before[local].page);
+    assert(after.block == before[local].block + cfg.hbf_blocks_per_zone);
+  }
+
+  // Strict OCP mode rejects in-place overwrite of a valid page.
+  assert(valid(ftl.translate(0, true)));
+  assert(ftl.write_order_errors() == 0);
+  assert(!valid(ftl.translate(0, true)));
+  assert(ftl.write_order_errors() == 1);
+  assert(!ftl.capacity_error());
+
+  // Writes beyond the configured capacity are rejected.
+  assert(!valid(ftl.translate(96, true)));
+  assert(ftl.capacity_error());
+}
+
+void test_zone_table_sram_is_tiny_for_512gib() {
+  memory_config cfg = make_config();
+  cfg.hbf_num_channels = 16;
+  cfg.hbf_num_subarrays = 16384;
+  cfg.hbf_pages_per_block = 64;
+  cfg.hbf_blocks_per_zone = 1;
+  cfg.hbf_size = 512ull * 1024 * 1024 * 1024;
+  hbf_ftl_t ftl(&cfg);
+  // A 4 KiB page-level table would need ~1 GiB; the zone table needs KiBs.
+  assert(ftl.zone_mapping_sram_bytes() < 1024 * 1024);
+  assert(ftl.zone_mapping_sram_bytes() > 0);
+  assert(ftl.page_mapping_entries() == 0);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   bool ran = false;
+  if (argc == 1 || std::strcmp(argv[1], "zone") == 0) {
+    test_ocp_zone_mapping_and_swap();
+    test_zone_table_sram_is_tiny_for_512gib();
+    ran = true;
+  }
   if (argc == 1 || std::strcmp(argv[1], "pseudo") == 0) {
     test_exact_media_tick_counts_and_buffer_invalidation();
     test_never_written_pages_have_unique_nonallocating_identity();

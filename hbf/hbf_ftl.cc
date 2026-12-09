@@ -151,6 +151,270 @@ hbf_ftl_t::hbf_ftl_t(const memory_config *config)
       m_config->hbf_page_size;
   m_max_blocks = bytes_per_block ? bytes_per_cube / bytes_per_block : 0;
   if (m_max_blocks == 0 && bytes_per_cube != 0) m_max_blocks = 1;
+
+  n_write_order_errors = 0;
+  n_zone_live_pages = 0;
+
+  // ── OCP zone table (media_mode 0) ───────────────────────────────────
+  // Each channel owns a contiguous slice of subarrays.  A zone is
+  // blocks_per_zone blocks in every subarray of the channel, so a zone's
+  // 4 KiB pages stripe across all of the channel's subarrays.
+  if (m_media_mode == 0) {
+    const unsigned nch = hbf_ftl_num_channels(m_config);
+    const unsigned nsa =
+        m_config->hbf_num_subarrays > 0 ? m_config->hbf_num_subarrays : 1;
+    unsigned per_ch = nsa / nch;
+    if (per_ch == 0) per_ch = 1;
+    const unsigned long long total_pages =
+        m_config->hbf_page_size ? m_config->hbf_size / m_config->hbf_page_size
+                                : 0;
+    unsigned long long pages_per_ch = (total_pages + nch - 1) / nch;
+    if (pages_per_ch == 0) pages_per_ch = 1;
+    unsigned P = m_config->hbf_pages_per_block;
+    if (P == 0) P = 1;
+    m_channel_zones.resize(nch);
+    for (unsigned c = 0; c < nch; ++c) {
+      channel_zone_state_t &cs = m_channel_zones[c];
+      cs.first_subarray = c * per_ch;
+      cs.num_subarrays = (c == nch - 1) ? (nsa - cs.first_subarray) : per_ch;
+      if (cs.num_subarrays == 0) cs.num_subarrays = 1;
+      cs.channel_total_pages = pages_per_ch;
+      cs.pages_per_zone = (unsigned long long)cs.num_subarrays * P *
+                          m_blocks_per_zone;
+      cs.num_zones = (pages_per_ch + cs.pages_per_zone - 1) / cs.pages_per_zone;
+      if (cs.num_zones == 0) cs.num_zones = 1;
+      cs.logical_to_phys_zone.resize((size_t)cs.num_zones);
+      for (unsigned long long z = 0; z < cs.num_zones; ++z)
+        cs.logical_to_phys_zone[(size_t)z] = (unsigned)z;
+      cs.phys_zone_pec.assign((size_t)cs.num_zones, 0);
+      cs.phys_zone_valid_pages.assign((size_t)cs.num_zones, 0);
+    }
+  }
+}
+
+unsigned hbf_ftl_t::channel_of_subarray(unsigned subarray) const {
+  for (size_t c = 0; c < m_channel_zones.size(); ++c) {
+    const channel_zone_state_t &cs = m_channel_zones[c];
+    if (subarray >= cs.first_subarray &&
+        subarray < cs.first_subarray + cs.num_subarrays)
+      return (unsigned)c;
+  }
+  return ~0u;
+}
+
+// Resolve a logical page through the zone table (O(1)).  Returns false on a
+// placement error or a write beyond the configured capacity.
+bool hbf_ftl_t::zone_locate(unsigned long long logical_page, bool is_write,
+                            zone_loc_t *loc) {
+  unsigned ch = 0;
+  unsigned long long local = 0;
+  if (!hbf_ftl_page_location(m_config, logical_page, &m_explicit_channel_map,
+                             &ch, &local)) {
+    m_mapping_error = true;
+    return false;
+  }
+  if (ch >= m_channel_zones.size()) {
+    m_mapping_error = true;
+    return false;
+  }
+  channel_zone_state_t &cs = m_channel_zones[ch];
+  unsigned long long lz = local / cs.pages_per_zone;
+  const unsigned long long in_zone_page = local % cs.pages_per_zone;
+  if (lz >= cs.num_zones) {
+    if (is_write && !m_config->hbf_route_all) {
+      n_capacity_exceeded++;
+      m_capacity_error = true;
+      return false;
+    }
+    lz %= cs.num_zones;  // route-all reads/writes of out-of-span addresses
+  }
+  if (is_write && !m_config->hbf_route_all &&
+      m_config->hbf_placement_mode != 2 && local >= cs.channel_total_pages) {
+    n_capacity_exceeded++;
+    m_capacity_error = true;
+    return false;
+  }
+  unsigned P = m_config->hbf_pages_per_block;
+  if (P == 0) P = 1;
+  const unsigned pz = cs.logical_to_phys_zone[(size_t)lz];
+  const unsigned local_sa = (unsigned)(in_zone_page % cs.num_subarrays);
+  const unsigned long long bank_page = in_zone_page / cs.num_subarrays;
+  const unsigned long long in_zone_block = bank_page / P;
+  const unsigned long long phys_block =
+      (unsigned long long)pz * m_blocks_per_zone + in_zone_block;
+  if (phys_block >= kPseudoBlockBit) {
+    m_mapping_error = true;
+    return false;
+  }
+  loc->channel = ch;
+  loc->logical_zone = (unsigned)lz;
+  loc->phys_zone = pz;
+  loc->subarray = cs.first_subarray + local_sa;
+  loc->block = (unsigned)phys_block;
+  loc->page = (unsigned)(bank_page % P);
+  loc->channel_local_page = local;
+  return true;
+}
+
+hbf_phys_addr_t hbf_ftl_t::translate_zone(unsigned long long logical_page,
+                                          bool is_write) {
+  const hbf_phys_addr_t invalid(~0u, ~0u, ~0u);
+  zone_loc_t loc;
+  if (!zone_locate(logical_page, is_write, &loc)) return invalid;
+  hbf_phys_addr_t phys(loc.subarray, loc.block, loc.page);
+  if (!is_write) return phys;  // reads never allocate or touch metadata
+
+  channel_zone_state_t &cs = m_channel_zones[loc.channel];
+  unsigned P = m_config->hbf_pages_per_block;
+  if (P == 0) P = 1;
+  block_key_t bk;
+  bk.subarray = loc.subarray;
+  bk.block = loc.block;
+  auto blk_it = m_blocks.find(bk);
+  if (blk_it == m_blocks.end()) {
+    if (m_blocks.size() >= m_max_blocks) {
+      n_capacity_exceeded++;
+      m_capacity_error = true;
+      return invalid;
+    }
+    block_info_t fresh;
+    fresh.total_pages = P;
+    fresh.free_pages = P;
+    fresh.valid_pages = 0;
+    fresh.next_free_page = 0;
+    fresh.erased = true;
+    fresh.erase_count = 0;
+    fresh.page_valid.assign(P, 0);
+    blk_it = m_blocks.insert(std::make_pair(bk, fresh)).first;
+  }
+  block_info_t &info = blk_it->second;
+  if (info.page_valid.size() != P) info.page_valid.assign(P, 0);
+
+  // Page 0 restarts a fully invalidated block (erase on reuse).
+  if (loc.page == 0 && info.valid_pages == 0 && info.next_free_page > 0) {
+    info.erased = false;
+    info.next_free_page = 0;
+    info.free_pages = info.total_pages;
+    info.page_valid.assign(P, 0);
+  }
+
+  if (info.page_valid[loc.page] != 0) {
+    // OCP §11.5.2: no random overwrite inside a NAND block.
+    n_write_order_errors++;
+    if (m_config->hbf_write_timeout_policy == 1) return invalid;
+    // Compatibility mode (legacy CUDA traces rewrite the same addresses):
+    // account the violation and reprogram in place without an erase.
+    return phys;
+  }
+
+  info.page_valid[loc.page] = 1;
+  info.valid_pages++;
+  if (info.free_pages > 0) info.free_pages--;
+  if (loc.page + 1 > info.next_free_page) info.next_free_page = loc.page + 1;
+  cs.phys_zone_valid_pages[loc.phys_zone]++;
+  n_zone_live_pages++;
+  n_allocations++;
+  return phys;
+}
+
+void hbf_ftl_t::invalidate_zone_page(unsigned long long logical_page) {
+  zone_loc_t loc;
+  if (!zone_locate(logical_page, false, &loc)) return;
+  block_key_t bk;
+  bk.subarray = loc.subarray;
+  bk.block = loc.block;
+  auto blk_it = m_blocks.find(bk);
+  if (blk_it == m_blocks.end()) return;
+  block_info_t &info = blk_it->second;
+  if (loc.page >= info.page_valid.size() || info.page_valid[loc.page] == 0)
+    return;
+  info.page_valid[loc.page] = 0;
+  if (info.valid_pages > 0) info.valid_pages--;
+  channel_zone_state_t &cs = m_channel_zones[loc.channel];
+  if (cs.phys_zone_valid_pages[loc.phys_zone] > 0)
+    cs.phys_zone_valid_pages[loc.phys_zone]--;
+  if (n_zone_live_pages > 0) n_zone_live_pages--;
+  if (info.valid_pages == 0) info.erased = false;  // dirty until re-erased
+}
+
+void hbf_ftl_t::invalidate_zone(unsigned channel, unsigned logical_zone) {
+  if (m_media_mode != 0 || channel >= m_channel_zones.size()) return;
+  channel_zone_state_t &cs = m_channel_zones[channel];
+  if (logical_zone >= cs.num_zones) return;
+  unsigned P = m_config->hbf_pages_per_block;
+  if (P == 0) P = 1;
+  const unsigned pz = cs.logical_to_phys_zone[logical_zone];
+  for (unsigned long long b = 0; b < m_blocks_per_zone; ++b) {
+    for (unsigned s = 0; s < cs.num_subarrays; ++s) {
+      block_key_t bk;
+      bk.subarray = cs.first_subarray + s;
+      bk.block = (unsigned)((unsigned long long)pz * m_blocks_per_zone + b);
+      auto it = m_blocks.find(bk);
+      if (it == m_blocks.end()) continue;
+      block_info_t &info = it->second;
+      for (size_t p = 0; p < info.page_valid.size(); ++p) {
+        if (info.page_valid[p] == 0) continue;
+        info.page_valid[p] = 0;
+        if (info.valid_pages > 0) info.valid_pages--;
+        if (cs.phys_zone_valid_pages[pz] > 0) cs.phys_zone_valid_pages[pz]--;
+        if (n_zone_live_pages > 0) n_zone_live_pages--;
+      }
+      if (info.valid_pages == 0 && info.next_free_page > 0)
+        info.erased = false;
+    }
+  }
+}
+
+bool hbf_ftl_t::swap_zones(unsigned channel, unsigned hot_logical_zone,
+                           unsigned cold_logical_zone) {
+  if (m_media_mode != 0 || channel >= m_channel_zones.size()) return false;
+  channel_zone_state_t &cs = m_channel_zones[channel];
+  if (hot_logical_zone == cold_logical_zone ||
+      hot_logical_zone >= cs.num_zones || cold_logical_zone >= cs.num_zones)
+    return false;
+  const unsigned hot_pz = cs.logical_to_phys_zone[hot_logical_zone];
+  const unsigned cold_pz = cs.logical_to_phys_zone[cold_logical_zone];
+  // OCP §11.4.1: the host must have invalidated both zones; HBF moves no data.
+  if (cs.phys_zone_valid_pages[hot_pz] != 0 ||
+      cs.phys_zone_valid_pages[cold_pz] != 0)
+    return false;
+  std::swap(cs.logical_to_phys_zone[hot_logical_zone],
+            cs.logical_to_phys_zone[cold_logical_zone]);
+  n_zone_remaps++;
+  return true;
+}
+
+unsigned hbf_ftl_t::resolve_physical_zone(unsigned channel,
+                                          unsigned logical_zone) const {
+  if (channel >= m_channel_zones.size() ||
+      logical_zone >= m_channel_zones[channel].num_zones)
+    return ~0u;
+  return m_channel_zones[channel].logical_to_phys_zone[logical_zone];
+}
+
+unsigned long long hbf_ftl_t::zone_count(unsigned channel) const {
+  return channel < m_channel_zones.size() ? m_channel_zones[channel].num_zones
+                                          : 0;
+}
+
+unsigned long long hbf_ftl_t::pages_per_zone(unsigned channel) const {
+  return channel < m_channel_zones.size()
+             ? m_channel_zones[channel].pages_per_zone
+             : 0;
+}
+
+unsigned long long hbf_ftl_t::physical_zone_pec(unsigned channel,
+                                                unsigned physical_zone) const {
+  if (channel >= m_channel_zones.size() ||
+      physical_zone >= m_channel_zones[channel].num_zones)
+    return 0;
+  return m_channel_zones[channel].phys_zone_pec[physical_zone];
+}
+
+unsigned long long hbf_ftl_t::zone_mapping_sram_bytes() const {
+  unsigned long long zones = 0;
+  for (const channel_zone_state_t &cs : m_channel_zones) zones += cs.num_zones;
+  return zones * 4;
 }
 
 // ============================================================================
@@ -159,6 +423,7 @@ hbf_ftl_t::hbf_ftl_t(const memory_config *config)
 hbf_phys_addr_t hbf_ftl_t::translate(unsigned long long logical_page,
                                      bool is_write) {
   n_translations++;
+  if (m_media_mode == 0) return translate_zone(logical_page, is_write);
 
   auto old_mapping = m_mapping.find(logical_page);
   if (old_mapping != m_mapping.end() && !is_write) return old_mapping->second;
@@ -228,6 +493,10 @@ hbf_phys_addr_t hbf_ftl_t::translate(unsigned long long logical_page,
 // invalidate() — mark a logical page no longer valid
 // ============================================================================
 void hbf_ftl_t::invalidate(unsigned long long logical_page) {
+  if (m_media_mode == 0) {
+    invalidate_zone_page(logical_page);
+    return;
+  }
   auto it = m_mapping.find(logical_page);
   if (it == m_mapping.end()) return;
 
@@ -459,21 +728,23 @@ void hbf_ftl_t::cycle() {
 // exceeds the configured threshold, a remap event is counted.
 // ============================================================================
 void hbf_ftl_t::maybe_zone_remap() {
-  if (m_blocks.empty()) return;
-  // Per-zone PEC: zone = block_id / blocks_per_zone.
-  std::map<unsigned, unsigned long long> zone_pec;
-  for (auto &kv : m_blocks) {
-    unsigned zone = kv.first.block / m_blocks_per_zone;
-    zone_pec[zone] += kv.second.erase_count;
-  }
-  if (zone_pec.size() < 2) return;
-  unsigned long long min_pec = ~0ull, max_pec = 0;
-  for (auto &zv : zone_pec) {
-    if (zv.second < min_pec) min_pec = zv.second;
-    if (zv.second > max_pec) max_pec = zv.second;
-  }
-  if (max_pec - min_pec > m_zone_remap_threshold) {
-    n_zone_remaps++;
+  // Zone mode: swap the logical zones that map to the hottest and coldest
+  // physical zones, but only among zones the host has fully invalidated.
+  for (size_t c = 0; c < m_channel_zones.size(); ++c) {
+    channel_zone_state_t &cs = m_channel_zones[c];
+    if (cs.num_zones < 2) continue;
+    long hot_lz = -1, cold_lz = -1;
+    unsigned long long hot_pec = 0, cold_pec = ~0ull;
+    for (unsigned long long lz = 0; lz < cs.num_zones; ++lz) {
+      unsigned pz = cs.logical_to_phys_zone[(size_t)lz];
+      if (cs.phys_zone_valid_pages[pz] != 0) continue;
+      unsigned long long pec = cs.phys_zone_pec[pz];
+      if (hot_lz < 0 || pec > hot_pec) { hot_pec = pec; hot_lz = (long)lz; }
+      if (cold_lz < 0 || pec < cold_pec) { cold_pec = pec; cold_lz = (long)lz; }
+    }
+    if (hot_lz < 0 || cold_lz < 0 || hot_lz == cold_lz) continue;
+    if (hot_pec - cold_pec > m_zone_remap_threshold)
+      swap_zones((unsigned)c, (unsigned)hot_lz, (unsigned)cold_lz);
   }
 }
 
@@ -660,6 +931,14 @@ void hbf_ftl_t::mark_block_erased(unsigned subarray, unsigned block) {
   // reuse page zero. The block was empty when selected from the free pool.
   it->second.erased = true;
   it->second.erase_count++;  // physical erase completed -> increment wear
+  if (m_media_mode == 0) {
+    unsigned ch = channel_of_subarray(subarray);
+    if (ch != ~0u && m_blocks_per_zone > 0) {
+      channel_zone_state_t &cs = m_channel_zones[ch];
+      unsigned pz = block / m_blocks_per_zone;
+      if (pz < cs.num_zones) cs.phys_zone_pec[pz]++;  // wear stays physical
+    }
+  }
 }
 
 // ============================================================================
@@ -676,7 +955,7 @@ hbf_usage_info_t hbf_ftl_t::get_usage() const {
   u.free_pages = 0;
   u.total_blocks = m_blocks.size();
   u.free_blocks = m_free_blocks.size();
-  u.logical_pages = m_mapping.size();
+  u.logical_pages = (m_media_mode == 0) ? n_zone_live_pages : m_mapping.size();
   u.subarrays_used = 0;
   u.subarrays_total =
       m_config->hbf_num_subarrays > 0 ? m_config->hbf_num_subarrays : 1;
@@ -744,21 +1023,31 @@ void hbf_ftl_t::print_stat(FILE *fp) const {
           m_media_mode == 0 ? "11.4: no GC, zone-based, no valid-data movement"
                             : "SSD semantics (comparison baseline)",
           m_media_mode == 0 ? "disabled" : "enabled");
-  if (m_media_mode == 0 && !m_blocks.empty()) {
-    // Per-zone PEC spread (host-controlled wear leveling, OCP 11.4.1).
-    std::map<unsigned, unsigned long long> zone_pec;
-    for (auto &kv : m_blocks) {
-      unsigned zone = kv.first.block / m_blocks_per_zone;
-      zone_pec[zone] += kv.second.erase_count;
-    }
+  if (m_media_mode == 0) {
+    unsigned long long zones = 0;
+    for (const channel_zone_state_t &cs : m_channel_zones) zones += cs.num_zones;
     unsigned long long min_pec = ~0ull, max_pec = 0;
-    for (auto &zv : zone_pec) {
-      if (zv.second < min_pec) min_pec = zv.second;
-      if (zv.second > max_pec) max_pec = zv.second;
-    }
-    fprintf(fp, "HBF FTL Zones:          %zu zones x %u blocks, PEC spread min=%llu max=%llu, remaps=%llu (threshold %u)\n",
-            zone_pec.size(), m_blocks_per_zone, min_pec, max_pec,
-            n_zone_remaps, m_zone_remap_threshold);
+    for (const channel_zone_state_t &cs : m_channel_zones)
+      for (unsigned long long pec : cs.phys_zone_pec) {
+        if (pec < min_pec) min_pec = pec;
+        if (pec > max_pec) max_pec = pec;
+      }
+    if (min_pec == ~0ull) min_pec = 0;
+    fprintf(fp,
+            "HBF FTL Mapping Mode:   OCP zone-level (SRAM zone table, %llu page-table entries)\n",
+            (unsigned long long)m_mapping.size());
+    fprintf(fp,
+            "HBF FTL Zone Table:     %zu channels x %llu zones/ch, %llu pages/zone, %llu bytes SRAM\n",
+            m_channel_zones.size(),
+            m_channel_zones.empty() ? 0ull : m_channel_zones[0].num_zones,
+            m_channel_zones.empty() ? 0ull : m_channel_zones[0].pages_per_zone,
+            zone_mapping_sram_bytes());
+    fprintf(fp,
+            "HBF FTL Zones:          %llu zones, PEC spread min=%llu max=%llu, remaps=%llu (threshold %u)\n",
+            zones, min_pec, max_pec, n_zone_remaps, m_zone_remap_threshold);
+    fprintf(fp, "HBF FTL Write Order Errors: %llu\n", n_write_order_errors);
+  } else {
+    fprintf(fp, "HBF FTL Mapping Mode:   SSD page-level (comparison baseline)\n");
   }
 
   // Capacity usage — what fraction of HBF is occupied.

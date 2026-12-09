@@ -1,4 +1,8 @@
-// HBF Phase 2: Simple Page-Level Flash Translation Layer
+// HBF Flash Translation Layer
+//
+// media_mode 0 (HBF, default): OCP HBF v0.7.0 zone-level mapping, no page
+//   table, no GC.  media_mode 1 (SSD): legacy page-level FTL + GREEDY GC,
+//   kept as a comparison baseline.
 //
 // Handles:
 //   1. Logical page → physical (subarray, block, page) mapping
@@ -101,11 +105,63 @@ class hbf_ftl_t {
   void mark_block_erasing(unsigned subarray, unsigned block);
   void mark_block_erased(unsigned subarray, unsigned block);
 
+  // ── OCP HBF v0.7.0 zone-level mapping (media_mode 0, §4.6 / §11.4.1) ──
+  // In HBF mode the device keeps NO 4 KiB page-level L2P table.  A Base-Die
+  // SRAM table maps each channel's logical zone to a physical zone; the page
+  // position inside a zone is derived arithmetically (bank/subarray stripe,
+  // then block, then page), so reads/writes stay 4 KiB-granular.
+  bool is_zone_mapped() const { return m_media_mode == 0; }
+  // Swap two logical zones' physical zones (host-driven wear leveling).  No
+  // data moves; both zones must hold no live pages (host invalidated them).
+  bool swap_zones(unsigned channel, unsigned hot_logical_zone,
+                  unsigned cold_logical_zone);
+  // Invalidate every live page of one logical zone (host-side preparation).
+  void invalidate_zone(unsigned channel, unsigned logical_zone);
+  unsigned resolve_physical_zone(unsigned channel,
+                                 unsigned logical_zone) const;
+  unsigned long long zone_count(unsigned channel) const;
+  unsigned long long pages_per_zone(unsigned channel) const;
+  unsigned long long physical_zone_pec(unsigned channel,
+                                       unsigned physical_zone) const;
+  // Base-Die SRAM footprint of the zone table (4 B per zone entry).
+  unsigned long long zone_mapping_sram_bytes() const;
+  unsigned long long page_mapping_entries() const { return m_mapping.size(); }
+  unsigned long long write_order_errors() const { return n_write_order_errors; }
+
   // Statistics
   void print_stat(FILE *fp) const;
 
  private:
   const memory_config *m_config;
+
+  struct channel_zone_state_t {
+    unsigned first_subarray;
+    unsigned num_subarrays;
+    unsigned long long channel_total_pages;
+    unsigned long long pages_per_zone;
+    unsigned long long num_zones;
+    std::vector<unsigned> logical_to_phys_zone;  // Base-Die SRAM table
+    std::vector<unsigned long long> phys_zone_pec;
+    std::vector<unsigned long long> phys_zone_valid_pages;
+  };
+  struct zone_loc_t {
+    unsigned channel;
+    unsigned logical_zone;
+    unsigned phys_zone;
+    unsigned subarray;
+    unsigned block;
+    unsigned page;
+    unsigned long long channel_local_page;
+  };
+  std::vector<channel_zone_state_t> m_channel_zones;
+  unsigned long long n_write_order_errors;
+  unsigned long long n_zone_live_pages;
+  bool zone_locate(unsigned long long logical_page, bool is_write,
+                   zone_loc_t *loc);
+  hbf_phys_addr_t translate_zone(unsigned long long logical_page,
+                                 bool is_write);
+  void invalidate_zone_page(unsigned long long logical_page);
+  unsigned channel_of_subarray(unsigned subarray) const;
 
   // logical page → physical address
   std::map<unsigned long long, hbf_phys_addr_t> m_mapping;
@@ -132,6 +188,8 @@ class hbf_ftl_t {
     unsigned next_free_page;  // next page to allocate in this block
     bool erased;
     unsigned long long erase_count;  // physical erase cycles (for wear leveling)
+    // Zone-mapped (HBF) mode only: per-page validity inside the block.
+    std::vector<unsigned char> page_valid;
   };
   std::map<block_key_t, block_info_t> m_blocks;
 
