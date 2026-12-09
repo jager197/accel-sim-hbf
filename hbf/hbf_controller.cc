@@ -185,6 +185,31 @@ hbf_controller_t::hbf_controller_t(unsigned partition_id,
   n_prog_resumes = 0;
   n_split_read_full = 0;
   n_split_write_full = 0;
+
+  // v0.6.0 LDPC ECC / Read Retry & Power / Package RC Thermal model
+  hbf_ecc_config_t ecc_cfg = hbf_default_ecc_config();
+  ecc_cfg.enabled = config->hbf_ecc_enabled;
+  ecc_cfg.oob_bytes_per_page = config->hbf_ecc_oob_bytes;
+  ecc_cfg.hard_decode_ticks = config->hbf_ecc_hard_latency;
+  ecc_cfg.soft_decode_ticks = config->hbf_ecc_soft_latency;
+  ecc_cfg.max_retries = config->hbf_ecc_max_retries;
+  ecc_cfg.initial_pec = config->hbf_ecc_initial_pec;
+  ecc_cfg.reclaim_reads = config->hbf_ecc_reclaim_reads;
+  m_ecc_model.configure(ecc_cfg);
+
+  hbf_thermal_config_t th_cfg = hbf_default_thermal_config();
+  th_cfg.enabled = config->hbf_thermal_enabled;
+  th_cfg.ambient_c = config->hbf_ambient_temp_c;
+  th_cfg.initial_temp_c = config->hbf_initial_temp_c;
+  th_cfg.gpu_coupling_c = config->hbf_gpu_coupling_c;
+  th_cfg.r_th_c_per_w = config->hbf_r_th;
+  th_cfg.c_th_j_per_c = config->hbf_c_th;
+  th_cfg.idle_power_w = config->hbf_idle_power_w;
+  th_cfg.t_light_c = config->hbf_therm_t_light;
+  th_cfg.t_heavy_c = config->hbf_therm_t_heavy;
+  th_cfg.t_critical_c = config->hbf_therm_t_critical;
+  th_cfg.update_interval_ticks = config->hbf_therm_update_ticks;
+  m_thermal_model.configure(th_cfg, m_dram_freq_mhz);
 }
 
 hbf_controller_t::~hbf_controller_t() {
@@ -370,6 +395,10 @@ void hbf_controller_t::push(mem_fetch *data) {
       }
     }
     m_channels[ch]->n_tx_bytes += host_bytes;
+    if (m_thermal_model.enabled()) {
+      double wb = hbf_aou_wire_bytes(m_channels[ch]->link().spec(), host_bytes, 1);
+      m_thermal_model.record_ucie_wire_bytes((unsigned)std::llround(wb));
+    }
     auto wb_it = m_write_buffer.find(page_addr);
     if (wb_it != m_write_buffer.end()) {
       // Coalesce into existing write buffer entry
@@ -661,6 +690,7 @@ void hbf_controller_t::cycle() {
   unsigned long long current_cycle =
       m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
   unsigned long long current_tick = ++m_hbf_tick;
+  m_thermal_model.advance(1);
 
   if (!m_mshr_queue.empty() || m_mshr.size() > 0 || !m_write_buffer.empty()) {
     n_cycles_active++;
@@ -743,21 +773,47 @@ void hbf_controller_t::cycle() {
             if (m_ftl)
               m_ftl->mark_block_erased(kv.second.subarray_id,
                                        kv.second.block_id);
+            unsigned long long bkey =
+                ((unsigned long long)kv.second.subarray_id << 32) |
+                (unsigned long long)kv.second.block_id;
+            m_ecc_model.on_block_erase(bkey);
+            m_thermal_model.record_erase_block();
             kv.second.op_state = OP_WAITING;
             m_mshr_queue.push_back(kv.first);
           } else if (kv.second.op_state == OP_READING) {
             kv.second.fill_cache_on_deliver = true;
             hbf_channel_t *ch = m_channels[kv.second.channel_id];
-            if (ch->tsv().enabled() || m_ecc_latency > 0) {
-              unsigned long long tsv_done = ch->reserve_tsv(
-                  i, current_tick, m_config->hbf_page_size);
-              kv.second.tsv_ecc_ready_tick = tsv_done + m_ecc_latency;
+            if (m_ecc_model.enabled()) {
+              unsigned long long bkey =
+                  ((unsigned long long)kv.second.subarray_id << 32) |
+                  (unsigned long long)kv.second.block_id;
+              hbf_ecc_outcome_t ecc = m_ecc_model.evaluate_read(
+                  bkey, m_config->hbf_page_size,
+                  m_thermal_model.temperature_c());
+              unsigned long long retry_ticks =
+                  (unsigned long long)ecc.extra_sense_retries *
+                  (unsigned long long)m_config->hbf_tR;
+              unsigned long long base_tick = current_tick + retry_ticks;
+              unsigned long long tsv_done = ch->tsv().enabled()
+                  ? ch->reserve_tsv(i, base_tick, ecc.tsv_total_bytes)
+                  : base_tick;
+              kv.second.tsv_ecc_ready_tick = tsv_done + ecc.decode_ticks;
               kv.second.op_state = OP_WAITING;
+              m_thermal_model.record_read_page(ecc.extra_sense_retries);
             } else {
-              kv.second.delivery_pending = true;
+              m_thermal_model.record_read_page(0);
+              if (ch->tsv().enabled() || m_ecc_latency > 0) {
+                unsigned long long tsv_done = ch->reserve_tsv(
+                    i, current_tick, m_config->hbf_page_size);
+                kv.second.tsv_ecc_ready_tick = tsv_done + m_ecc_latency;
+                kv.second.op_state = OP_WAITING;
+              } else {
+                kv.second.delivery_pending = true;
+              }
             }
           } else {
             // Program completion: mark for non-posted acknowledgement.
+            m_thermal_model.record_program_page();
             kv.second.fill_cache_on_deliver = false;
             kv.second.delivery_pending = true;
           }
@@ -811,6 +867,10 @@ void hbf_controller_t::cycle() {
       continue;
     }
     ch->n_transfer_bytes += transfer_bytes;
+    if (transfer_bytes > 0 && m_thermal_model.enabled()) {
+      double wb = hbf_aou_wire_bytes(ch->link().spec(), transfer_bytes, 5);
+      m_thermal_model.record_ucie_wire_bytes((unsigned)std::llround(wb));
+    }
     mem_fetch *mf = fit->mf;
     if (mf->get_access_type() != L1_WRBK_ACC &&
         mf->get_access_type() != L2_WRBK_ACC) {
@@ -853,6 +913,10 @@ void hbf_controller_t::cycle() {
         break;
       }
       ch->n_transfer_bytes += transfer_bytes;
+      if (transfer_bytes > 0 && m_thermal_model.enabled()) {
+        double wb = hbf_aou_wire_bytes(ch->link().spec(), transfer_bytes, 5);
+        m_thermal_model.record_ucie_wire_bytes((unsigned)std::llround(wb));
+      }
       if (mf->get_access_type() != L1_WRBK_ACC &&
           mf->get_access_type() != L2_WRBK_ACC) {
         mf->set_reply();
@@ -974,8 +1038,9 @@ void hbf_controller_t::cycle() {
 void hbf_controller_t::schedule_operations() {
   // active-count maintained incrementally by m_active_subarrays — scanning
   // all sub-arrays here every cycle was the main simulation bottleneck.
+  unsigned eff_max_active = m_thermal_model.effective_max_active(m_max_active);
   unsigned active_count = (unsigned)m_active_subarrays.size();
-  if (active_count >= m_max_active && !m_config->hbf_prog_suspend_enabled) return;
+  if (active_count >= eff_max_active && !m_config->hbf_prog_suspend_enabled) return;
 
   // Scheduling policy (v0.4): pick the queue entry to issue next.
   //   mode 0 (FCFS): first WAITING entry (FIFO).
@@ -986,8 +1051,8 @@ void hbf_controller_t::schedule_operations() {
   bool prefer_reads =
       (m_scheduler == 1) || (m_scheduler == 2 && !drain_active);
 
-  for (unsigned issued = 0; issued < m_max_active; issued++) {
-    if (active_count >= m_max_active && !m_config->hbf_prog_suspend_enabled) break;
+  for (unsigned issued = 0; issued < eff_max_active; issued++) {
+    if (active_count >= eff_max_active && !m_config->hbf_prog_suspend_enabled) break;
 
     std::vector<std::list<unsigned long long>::iterator> candidate_iters;
     std::vector<hbf_schedule_candidate_t> candidates;
@@ -1011,7 +1076,7 @@ void hbf_controller_t::schedule_operations() {
                          (m_hbf_tick >= entry.first_arrival_tick + m_cmd_decode_latency);
         candidate.aggregation_pending = entry.read_aggregation_pending || !cmd_ready;
         candidate.is_read = !entry.pending.front()->get_is_write();
-        bool allow_new = (active_count < m_max_active) && cand_sa->is_idle();
+        bool allow_new = (active_count < eff_max_active) && cand_sa->is_idle();
         bool allow_preempt = candidate.is_read && cand_sa->can_suspend();
         if (candidate.is_read && !cand_sa->is_idle() && !allow_preempt) {
           bool by_slice = false, by_cap = false;
@@ -1381,6 +1446,24 @@ void hbf_controller_t::print_stat(FILE *simFile) {
     }
     fprintf(simFile, "HBF Program Suspend:    suspends=%llu resumes=%llu slice_protected=%llu cap_blocked=%llu\n",
             n_prog_suspends, n_prog_resumes, tot_slice_blk, tot_cap_blk);
+  }
+  if (m_ecc_model.enabled()) {
+    fprintf(simFile, "HBF LDPC ECC:           checked=%llu hard_pass=%llu retries=%llu (passes=%llu, soft=%llu) reclaim=%llu uecc=%llu avg_rber=%.2e max_rber=%.2e\n",
+            m_ecc_model.n_reads_checked, m_ecc_model.n_hard_pass,
+            m_ecc_model.n_retry_events, m_ecc_model.n_total_retry_passes,
+            m_ecc_model.n_soft_ldpc_invocations,
+            m_ecc_model.n_reclaim_triggers, m_ecc_model.n_uncorrectable,
+            m_ecc_model.avg_rber(), m_ecc_model.max_rber());
+  }
+  if (m_thermal_model.enabled()) {
+    m_thermal_model.flush_window();
+    fprintf(simFile, "HBF Power & Thermal:    avg=%.2f W peak=%.2f W total=%.4f mJ | temp=%.2f C (peak=%.2f C) state=%s transitions=%llu (N/L/H/C=%llu/%llu/%llu/%llu)\n",
+            m_thermal_model.avg_power_w(), m_thermal_model.peak_power_w(),
+            m_thermal_model.total_energy_j() * 1e3,
+            m_thermal_model.temperature_c(), m_thermal_model.peak_temperature_c(),
+            m_thermal_model.state_name(), m_thermal_model.n_state_transitions,
+            m_thermal_model.n_state_ticks[0], m_thermal_model.n_state_ticks[1],
+            m_thermal_model.n_state_ticks[2], m_thermal_model.n_state_ticks[3]);
   }
   fprintf(simFile, "==========================================================\n\n");
 }

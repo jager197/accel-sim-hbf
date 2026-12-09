@@ -55,8 +55,13 @@ COMMON_FLAGS=(
   "$ROOT/hbf/hbf_subarray.cc" \
   -o "$BUILD_DIR/test_v05_ocp"
 
+"$CXX" "${COMMON_FLAGS[@]}" \
+  "$ROOT/hbf/tests/test_v06_ecc_thermal.cc" \
+  -o "$BUILD_DIR/test_v06_ecc_thermal"
+
 "$BUILD_DIR/test_p0_core"
 "$BUILD_DIR/test_write_coverage"
 "$BUILD_DIR/test_multistack_mapping"
 "$BUILD_DIR/test_v05_ocp"
+"$BUILD_DIR/test_v06_ecc_thermal"
 echo "hbf core tests: passed (sanitize=$SANITIZE)"

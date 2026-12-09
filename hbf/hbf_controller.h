@@ -24,6 +24,8 @@
 #include "hbf_subarray.h"
 #include "hbf_page_cache.h"
 #include "hbf_channel.h"
+#include "hbf_ecc.h"
+#include "hbf_thermal.h"
 #include "hbf_mapping.h"
 #include "hbf_trace.h"
 
@@ -276,6 +278,8 @@ class hbf_controller_t {
   mem_fetch *return_queue_top();
   unsigned que_length() const;
   void print_stat(FILE *simFile);
+  const hbf_ecc_model_t &ecc_model() const { return m_ecc_model; }
+  const hbf_thermal_model_t &thermal_model() const { return m_thermal_model; }
   bool has_work() const;
   unsigned get_num_channels() const { return m_num_channels; }
 
@@ -483,6 +487,10 @@ class hbf_controller_t {
   unsigned long long n_prog_resumes;
   unsigned long long n_split_read_full;
   unsigned long long n_split_write_full;
+
+  // v0.6.0 LDPC ECC / Read Retry & Energy / Package RC Thermal Throttling
+  hbf_ecc_model_t m_ecc_model;
+  hbf_thermal_model_t m_thermal_model;
 };
 
 #endif  // HBF_CONTROLLER_H
