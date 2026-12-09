@@ -230,6 +230,32 @@ class hbf_write_coverage_t {
     return !m_covered.empty() && m_covered_bytes == m_covered.size();
   }
 
+  // v0.5.0 OCP Pending Write Forwarding check: returns true iff every byte
+  // in [page_offset, page_offset + bytes) is already buffered in this page.
+  bool covers_range(unsigned long long page_offset, unsigned bytes) const {
+    if (bytes == 0) return true;
+    if (page_offset > m_covered.size() || bytes > m_covered.size() - page_offset)
+      return false;
+    for (unsigned long long i = page_offset; i < page_offset + bytes; ++i) {
+      if (m_covered[(size_t)i] == 0) return false;
+    }
+    return true;
+  }
+
+  bool covers_mask(unsigned long long mask_page_offset,
+                   const mem_access_byte_mask_t &mask) const {
+    bool any = false;
+    for (unsigned i = 0; i < MAX_MEMORY_ACCESS_SIZE; ++i) {
+      if (!mask.test(i)) continue;
+      any = true;
+      if (mask_page_offset + i >= m_covered.size() ||
+          m_covered[(size_t)(mask_page_offset + i)] == 0) {
+        return false;
+      }
+    }
+    return any;
+  }
+
  private:
   std::vector<unsigned char> m_covered;
   unsigned m_covered_bytes;
@@ -326,7 +352,13 @@ class hbf_controller_t {
   // a single NAND page read. This is the key mechanism that enables
   // HBF to match HBM bandwidth despite µs-scale NAND latency.
   // MSHR operation state (for erase-before-write flow)
-  enum mshr_op_t { OP_WAITING, OP_READING, OP_ERASING, OP_PROGRAMMING };
+  enum mshr_op_t {
+    OP_WAITING,
+    OP_READING,
+    OP_ERASING,
+    OP_PROGRAMMING,
+    OP_SUSPENDED
+  };
 
   struct mshr_entry_t {
     unsigned long long phys_page;       // physical page address
@@ -346,8 +378,21 @@ class hbf_controller_t {
     unsigned long long requested_bytes;
     unsigned write_covered_bytes;    // unique bytes in this write aggregation window
     unsigned long long cache_hit_ready_tick;  // 0 = no cache hit; >0 = ready at this HBF tick
+    unsigned long long tsv_ecc_ready_tick;    // 0 = no TSV/ECC wait; >0 = ready after TSV+ECC
     std::vector<mem_fetch *> pending; // requests waiting for this page
   };
+
+  // v0.5.0: Read replies served directly from an open write-aggregation entry
+  // via OCP Pending Write Forwarding (or marked with 0xA missing-fragment).
+  struct forward_reply_t {
+    mem_fetch *mf;
+    unsigned channel_id;
+    unsigned long long page_addr;
+    unsigned long long arrival_cycle;
+    unsigned long long ready_tick;
+    bool missing_0xA;
+  };
+  std::list<forward_reply_t> m_forward_replies;
   std::map<unsigned long long, mshr_entry_t> m_mshr;
   std::list<unsigned long long> m_mshr_queue;  // FIFO of pages waiting for sub-array
 
@@ -424,6 +469,20 @@ class hbf_controller_t {
   unsigned long long n_read_aggregation_pages;
   unsigned long long n_first_request_latency;
   unsigned long long n_first_request_pages;
+
+  // v0.5.0 OCP hierarchy, bidirectional UCIe/AoU, split queues, forwarding, suspend
+  bool m_split_rw_queues;
+  unsigned m_max_outstanding_reads;
+  unsigned m_mocs_credits;
+  bool m_pending_forwarding;
+  unsigned m_ecc_latency;
+  unsigned m_cmd_decode_latency;
+  unsigned long long n_pending_write_forwards;
+  unsigned long long n_pending_missing_0xA;
+  unsigned long long n_prog_suspends;
+  unsigned long long n_prog_resumes;
+  unsigned long long n_split_read_full;
+  unsigned long long n_split_write_full;
 };
 
 #endif  // HBF_CONTROLLER_H

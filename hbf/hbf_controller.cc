@@ -74,16 +74,21 @@ hbf_controller_t::hbf_controller_t(unsigned partition_id,
   // ceil division keeps partition mapping well-defined for small spans.
   m_pages_per_channel =
       (total_pages + m_num_channels - 1) / m_num_channels;
-  // Per-channel interface bandwidth: GB/s -> bytes per DRAM tick.
-  double bw_bytes_per_tick =
-      config->hbf_channel_bw_gbps * 1000.0 / m_dram_freq_mhz;
+  // Per-channel OCP v0.7.0 interface link, Die/Bank/Plane hierarchy, and Core TSVs.
+  hbf_ucie_spec_t link_spec = hbf_make_ucie_spec(
+      config->hbf_speed_grade, config->hbf_channel_bw_gbps,
+      config->hbf_axi_ports, config->hbf_ucie_link_overhead);
   m_channels = new hbf_channel_t *[m_num_channels];
   unsigned per_ch_subarrays = m_num_subarrays / m_num_channels;
   for (unsigned c = 0; c < m_num_channels; c++) {
     unsigned first = c * per_ch_subarrays;
     unsigned count =
         (c == m_num_channels - 1) ? (m_num_subarrays - first) : per_ch_subarrays;
-    m_channels[c] = new hbf_channel_t(c, first, count, bw_bytes_per_tick);
+    m_channels[c] = new hbf_channel_t(
+        c, first, count, link_spec, m_dram_freq_mhz,
+        config->hbf_dies_per_channel, config->hbf_banks_per_channel,
+        config->hbf_planes_per_bank, config->hbf_tsv_channels,
+        config->hbf_tsv_bw_gbps);
   }
 
   // Allocate only the pointer table. Sub-array state and page-buffer storage
@@ -166,6 +171,20 @@ hbf_controller_t::hbf_controller_t(unsigned partition_id,
   n_read_requests = 0;
   n_write_requests = 0;
   max_read_latency = 0;
+
+  // v0.5.0 fields
+  m_split_rw_queues = config->hbf_split_rw_queues;
+  m_max_outstanding_reads = config->hbf_max_outstanding_reads;
+  m_mocs_credits = config->hbf_mocs_credits;
+  m_pending_forwarding = config->hbf_pending_forwarding;
+  m_ecc_latency = config->hbf_ecc_latency;
+  m_cmd_decode_latency = config->hbf_cmd_decode_latency;
+  n_pending_write_forwards = 0;
+  n_pending_missing_0xA = 0;
+  n_prog_suspends = 0;
+  n_prog_resumes = 0;
+  n_split_read_full = 0;
+  n_split_write_full = 0;
 }
 
 hbf_controller_t::~hbf_controller_t() {
@@ -185,8 +204,16 @@ hbf_controller_t::~hbf_controller_t() {
 
 hbf_subarray_t *hbf_controller_t::ensure_subarray(unsigned subarray_id) {
   assert(subarray_id < m_num_subarrays);
-  if (m_subarrays[subarray_id] == NULL)
+  if (m_subarrays[subarray_id] == NULL) {
     m_subarrays[subarray_id] = new hbf_subarray_t(subarray_id, m_config);
+    for (unsigned c = 0; c < m_num_channels; ++c) {
+      if (m_channels[c]->owns_subarray(subarray_id)) {
+        m_subarrays[subarray_id]->set_location(
+            m_channels[c]->decode_plane(subarray_id));
+        break;
+      }
+    }
+  }
   return m_subarrays[subarray_id];
 }
 
@@ -283,11 +310,31 @@ bool hbf_controller_t::add_write_coverage(write_buffer_entry_t *entry,
 // ============================================================================
 bool hbf_controller_t::full(bool is_write) const {
   unsigned max_q = m_config->hbf_max_outstanding;
-  if (max_q == 0) return false;  // unlimited
-  // The limit applies to unique page operations in the logical cube. Buffered
-  // pages are included so a full MSHR cannot be hidden behind an unbounded
-  // write buffer.
-  return m_mshr.size() + m_write_buffer.size() >= max_q;
+  if (!m_split_rw_queues) {
+    if (max_q == 0) return false;  // unlimited
+    return m_mshr.size() + m_write_buffer.size() >= max_q;
+  }
+  // v0.5.0 Split Host R/W Admission Queues:
+  // Reads and writes use decoupled admission budgets so slow tPROG writes
+  // cannot head-of-line stall GPU read issue to idle planes.
+  unsigned active_reads = (unsigned)m_forward_replies.size();
+  unsigned active_writes = (unsigned)m_write_buffer.size();
+  for (const auto &kv : m_mshr) {
+    if (kv.second.is_write_operation)
+      ++active_writes;
+    else
+      ++active_reads;
+  }
+  if (is_write) {
+    unsigned max_w = m_write_buffer_max +
+                     m_config->hbf_max_outstanding_writes * m_num_channels;
+    if (max_q > 0 && max_w > max_q) max_w = max_q;
+    if (max_w == 0) return false;
+    return active_writes >= max_w;
+  }
+  unsigned max_r = m_max_outstanding_reads > 0 ? m_max_outstanding_reads : max_q;
+  if (max_r == 0) return false;
+  return active_reads >= max_r;
 }
 
 // ============================================================================
@@ -313,10 +360,16 @@ void hbf_controller_t::push(mem_fetch *data) {
                     data->get_data_size(), (unsigned)que_length(), 0, false,
                     false, "");
 
-  // Writes: buffer first, then flush to MSHR
+  // Writes: charge UCIe TX link accounting, buffer first, then flush to MSHR
   if (data->get_is_write()) {
     mem_access_byte_mask_t mask = data->get_access_byte_mask();
     unsigned host_bytes = hbf_effective_write_bytes(mask, data->get_data_size());
+    if (m_channels[ch]->link().spec().speed_grade > 0) {
+      if (!m_channels[ch]->try_consume_tx_credit(host_bytes, 1)) {
+        m_channels[ch]->n_tx_stall_ticks++;
+      }
+    }
+    m_channels[ch]->n_tx_bytes += host_bytes;
     auto wb_it = m_write_buffer.find(page_addr);
     if (wb_it != m_write_buffer.end()) {
       // Coalesce into existing write buffer entry
@@ -358,15 +411,49 @@ void hbf_controller_t::push(mem_fetch *data) {
 
   n_requested_read_bytes += data->get_data_size();
 
-  // Reads: flush any buffered writes to same page first (read-after-write)
+  // Reads: check open 4 KiB write-aggregation buffer (read-after-write)
   auto wb_it = m_write_buffer.find(page_addr);
   if (wb_it != m_write_buffer.end()) {
+    if (m_pending_forwarding) {
+      // v0.5.0 OCP Pending Write Forwarding state-transition contract:
+      // - If all requested bytes are already buffered in the open 4 KiB DLU,
+      //   forward directly from Base-Die buffer without flushing a partial page.
+      // - If any requested byte is unwritten in the open DLU, record OCP 0xA
+      //   missing-fragment status while preserving write aggregation.
+      new_addr_type addr = data->get_addr();
+      unsigned long long relative =
+          addr >= m_config->hbf_base_addr ? addr - m_config->hbf_base_addr : addr;
+      unsigned long long offset =
+          m_config->hbf_page_size > 0 ? (relative % m_config->hbf_page_size) : 0;
+      mem_access_byte_mask_t rmask = data->get_access_byte_mask();
+      bool covered = false;
+      if (rmask.any()) {
+        unsigned long long mask_base =
+            relative - relative % MAX_MEMORY_ACCESS_SIZE;
+        covered = wb_it->second.coverage.covers_mask(
+            m_config->hbf_page_size > 0 ? (mask_base % m_config->hbf_page_size) : 0,
+            rmask);
+      } else {
+        covered = wb_it->second.coverage.covers_range(offset, data->get_data_size());
+      }
+      forward_reply_t rep = {};
+      rep.mf = data;
+      rep.channel_id = ch;
+      rep.page_addr = page_addr;
+      rep.arrival_cycle = current_cycle;
+      rep.ready_tick = current_tick + m_config->hbf_cache_hit_latency;
+      rep.missing_0xA = !covered;
+      if (covered)
+        n_pending_write_forwards++;
+      else
+        n_pending_missing_0xA++;
+      m_forward_replies.push_back(rep);
+      return;
+    }
+    // Legacy compatibility: force-flush buffered write before serving read.
     flush_write_buffer_entry(wb_it->first, true);
     wb_it = m_write_buffer.find(page_addr);
     if (wb_it != m_write_buffer.end()) {
-      // If an earlier write for this page is already in flight, attach the
-      // read to that entry. This preserves read-after-write ordering even
-      // when the channel outstanding-write limit deferred the flush.
       for (auto &pending_entry : m_mshr) {
         if (pending_entry.second.phys_page != page_addr ||
             pending_entry.second.pending.empty())
@@ -412,6 +499,7 @@ void hbf_controller_t::push(mem_fetch *data) {
   entry.is_write_operation = false;
   entry.first_delivery_recorded = false;
   entry.cache_hit_ready_tick = 0;
+  entry.tsv_ecc_ready_tick = 0;
   entry.first_arrival_cycle = current_cycle;
   entry.first_arrival_tick = current_tick;
   entry.requested_bytes = data->get_data_size();
@@ -504,6 +592,7 @@ bool hbf_controller_t::flush_write_buffer_entry(unsigned long long page_addr,
   entry.is_write_operation = true;
   entry.first_delivery_recorded = false;
   entry.cache_hit_ready_tick = 0;
+  entry.tsv_ecc_ready_tick = 0;
   entry.first_arrival_cycle = wb.first_arrival_cycle;
   entry.first_arrival_tick = wb.first_arrival_tick;
   entry.requested_bytes = 0;
@@ -643,42 +732,97 @@ void hbf_controller_t::cycle() {
     hbf_subarray_t *sa = m_subarrays[i];
     sa->cycle();
     if (sa->get_state() == hbf_subarray_t::IDLE) {
-      // Find the MSHR entry this sub-array was serving.
+      // Find the currently active (non-waiting, non-suspended) MSHR entry on this plane.
       for (auto &kv : m_mshr) {
-        if (kv.second.op_state != OP_WAITING && kv.second.subarray_id == i &&
-            !kv.second.delivery_pending) {
+        if (kv.second.op_state != OP_WAITING &&
+            kv.second.op_state != OP_SUSPENDED &&
+            kv.second.subarray_id == i &&
+            !kv.second.delivery_pending &&
+            kv.second.tsv_ecc_ready_tick == 0) {
           if (kv.second.op_state == OP_ERASING) {
-            // Erase completion: block is now erased; no data to deliver.
-            // Re-queue the entry so schedule_operations() issues the PROGRAM.
-            // (Without this the entry sits in m_mshr but never gets picked
-            // up again — the write-path deadlock.)
             if (m_ftl)
               m_ftl->mark_block_erased(kv.second.subarray_id,
                                        kv.second.block_id);
             kv.second.op_state = OP_WAITING;
             m_mshr_queue.push_back(kv.first);
+          } else if (kv.second.op_state == OP_READING) {
+            kv.second.fill_cache_on_deliver = true;
+            hbf_channel_t *ch = m_channels[kv.second.channel_id];
+            if (ch->tsv().enabled() || m_ecc_latency > 0) {
+              unsigned long long tsv_done = ch->reserve_tsv(
+                  i, current_tick, m_config->hbf_page_size);
+              kv.second.tsv_ecc_ready_tick = tsv_done + m_ecc_latency;
+              kv.second.op_state = OP_WAITING;
+            } else {
+              kv.second.delivery_pending = true;
+            }
           } else {
-            // Read/program completion: mark for incremental delivery.
-            kv.second.fill_cache_on_deliver =
-                (kv.second.op_state == OP_READING);
+            // Program completion: mark for non-posted acknowledgement.
+            kv.second.fill_cache_on_deliver = false;
             kv.second.delivery_pending = true;
           }
           break;
         }
       }
-      it = m_active_subarrays.erase(it);
+      // If a preempted write is paused on this plane, resume it immediately
+      // (adds tRES resume overhead and resets its uninterrupted progress slice).
+      if (sa->has_suspended_program()) {
+        for (auto &kv : m_mshr) {
+          if (kv.second.op_state == OP_SUSPENDED && kv.second.subarray_id == i) {
+            if (sa->resume_program()) {
+              kv.second.op_state = OP_PROGRAMMING;
+              n_prog_resumes++;
+            }
+            break;
+          }
+        }
+        ++it;
+      } else {
+        it = m_active_subarrays.erase(it);
+      }
     } else {
       ++it;
     }
   }
 
-  // Cache hits use the same incremental delivery path as completed NAND ops.
+  // Cache hits and TSV+ECC pipeline completions promote to delivery_pending.
   for (auto &kv : m_mshr) {
     if (!kv.second.delivery_pending &&
         kv.second.cache_hit_ready_tick != 0 &&
         current_tick >= kv.second.cache_hit_ready_tick) {
       kv.second.delivery_pending = true;
     }
+    if (!kv.second.delivery_pending &&
+        kv.second.tsv_ecc_ready_tick != 0 &&
+        current_tick >= kv.second.tsv_ecc_ready_tick) {
+      kv.second.delivery_pending = true;
+    }
+  }
+
+  // Deliver ready OCP Pending Write Forwarding replies (and 0xA status replies).
+  for (auto fit = m_forward_replies.begin(); fit != m_forward_replies.end();) {
+    if (current_tick < fit->ready_tick) { ++fit; continue; }
+    if (m_returnq->get_length() >= m_returnq->get_max_len()) break;
+    hbf_channel_t *ch = m_channels[fit->channel_id];
+    unsigned transfer_bytes = fit->missing_0xA ? 0 : fit->mf->get_data_size();
+    if (transfer_bytes > 0 && !ch->try_consume_rx_credit(transfer_bytes, 5)) {
+      ch->n_transfer_stall_ticks++;
+      ++fit;
+      continue;
+    }
+    ch->n_transfer_bytes += transfer_bytes;
+    mem_fetch *mf = fit->mf;
+    if (mf->get_access_type() != L1_WRBK_ACC &&
+        mf->get_access_type() != L2_WRBK_ACC) {
+      mf->set_reply();
+    }
+    m_returnq->push(mf);
+    unsigned long long lat = current_cycle - fit->arrival_cycle;
+    total_read_latency += lat;
+    n_bytes_read += mf->get_data_size();
+    n_read_requests++;
+    if (lat > max_read_latency) max_read_latency = lat;
+    fit = m_forward_replies.erase(fit);
   }
 
   // Step 2: Deliver as many completed requests as the return queue and link
@@ -831,7 +975,7 @@ void hbf_controller_t::schedule_operations() {
   // active-count maintained incrementally by m_active_subarrays — scanning
   // all sub-arrays here every cycle was the main simulation bottleneck.
   unsigned active_count = (unsigned)m_active_subarrays.size();
-  if (active_count >= m_max_active) return;
+  if (active_count >= m_max_active && !m_config->hbf_prog_suspend_enabled) return;
 
   // Scheduling policy (v0.4): pick the queue entry to issue next.
   //   mode 0 (FCFS): first WAITING entry (FIFO).
@@ -843,7 +987,7 @@ void hbf_controller_t::schedule_operations() {
       (m_scheduler == 1) || (m_scheduler == 2 && !drain_active);
 
   for (unsigned issued = 0; issued < m_max_active; issued++) {
-    if (active_count >= m_max_active) break;
+    if (active_count >= m_max_active && !m_config->hbf_prog_suspend_enabled) break;
 
     std::vector<std::list<unsigned long long>::iterator> candidate_iters;
     std::vector<hbf_schedule_candidate_t> candidates;
@@ -862,9 +1006,21 @@ void hbf_controller_t::schedule_operations() {
           fail_fast("queued mapping violates channel/subarray affinity",
                     entry.phys_page);
         }
-        candidate.aggregation_pending = entry.read_aggregation_pending;
-        candidate.subarray_idle = ensure_subarray(entry.subarray_id)->is_idle();
+        hbf_subarray_t *cand_sa = ensure_subarray(entry.subarray_id);
+        bool cmd_ready = (m_cmd_decode_latency == 0) ||
+                         (m_hbf_tick >= entry.first_arrival_tick + m_cmd_decode_latency);
+        candidate.aggregation_pending = entry.read_aggregation_pending || !cmd_ready;
         candidate.is_read = !entry.pending.front()->get_is_write();
+        bool allow_new = (active_count < m_max_active) && cand_sa->is_idle();
+        bool allow_preempt = candidate.is_read && cand_sa->can_suspend();
+        if (candidate.is_read && !cand_sa->is_idle() && !allow_preempt) {
+          bool by_slice = false, by_cap = false;
+          if (cand_sa->try_check_suspend_blocked(&by_slice, &by_cap)) {
+            if (by_slice) cand_sa->n_prog_suspend_blocked_slice++;
+            if (by_cap) cand_sa->n_prog_suspend_blocked_cap++;
+          }
+        }
+        candidate.subarray_idle = allow_new || allow_preempt;
       }
       candidate_iters.push_back(qit);
       candidates.push_back(candidate);
@@ -892,7 +1048,10 @@ void hbf_controller_t::schedule_operations() {
     hbf_channel_t *ch = m_channels[mshr_it->second.channel_id];
     assert(sa_id < m_num_subarrays);
     assert(ch->owns_subarray(sa_id));
-    assert(m_subarrays[sa_id] != NULL && m_subarrays[sa_id]->is_idle());
+    assert(m_subarrays[sa_id] != NULL &&
+           (m_subarrays[sa_id]->is_idle() ||
+            (!mshr_it->second.pending.front()->get_is_write() &&
+             m_subarrays[sa_id]->can_suspend())));
 
     hbf_subarray_t *sa = m_subarrays[sa_id];
     mem_fetch *first_mf = mshr_it->second.pending.front();
@@ -952,8 +1111,23 @@ void hbf_controller_t::schedule_operations() {
         mshr_it->second.issue_cycle = m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
         n_cache_hits++;
       } else {
-        // Cache miss — normal subarray read
-        sa->start_read(mshr_it->second.page_offset, mshr_it->second.block_id);
+        // Cache miss — normal plane sense or bounded Program Suspend preemption
+        if (!sa->is_idle() && sa->can_suspend()) {
+          // Mark the active PROGRAM MSHR entry on this plane as OP_SUSPENDED
+          for (auto &wkv : m_mshr) {
+            if (wkv.second.op_state == OP_PROGRAMMING &&
+                wkv.second.subarray_id == sa_id) {
+              wkv.second.op_state = OP_SUSPENDED;
+              break;
+            }
+          }
+          bool suspended = sa->suspend_program_for_read(
+              mshr_it->second.page_offset, mshr_it->second.block_id);
+          assert(suspended);
+          n_prog_suspends++;
+        } else {
+          sa->start_read(mshr_it->second.page_offset, mshr_it->second.block_id);
+        }
         mshr_it->second.op_state = OP_READING;
         mshr_it->second.issue_cycle = m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
         n_page_reads++;
@@ -971,10 +1145,9 @@ void hbf_controller_t::schedule_operations() {
 
     m_mshr_queue.erase(it);
     if (mshr_it->second.op_state != OP_WAITING) {
-      // Issued a real NAND op (READ/PROGRAM/ERASE) — track the sub-array as
-      // active so cycle() only ticks busy sub-arrays.
-      m_active_subarrays.insert(sa_id);
-      active_count++;
+      // Track active planes; a suspend preemption reuses an already-active plane.
+      auto ins = m_active_subarrays.insert(sa_id);
+      if (ins.second) active_count++;
     }
   }
 }
@@ -992,13 +1165,14 @@ mem_fetch *hbf_controller_t::return_queue_top() {
 
 unsigned hbf_controller_t::que_length() const {
   return (unsigned)(m_mshr_queue.size() + m_mshr.size() +
-                    m_write_buffer.size() + m_returnq->get_length());
+                    m_write_buffer.size() + m_forward_replies.size() +
+                    m_returnq->get_length());
 }
 
 bool hbf_controller_t::has_work() const {
   return !m_mshr.empty() || !m_mshr_queue.empty() ||
-         !m_write_buffer.empty() || !m_active_subarrays.empty() ||
-         m_returnq->get_length() != 0;
+         !m_write_buffer.empty() || !m_forward_replies.empty() ||
+         !m_active_subarrays.empty() || m_returnq->get_length() != 0;
 }
 
 // ============================================================================
@@ -1167,5 +1341,46 @@ void hbf_controller_t::print_stat(FILE *simFile) {
             m_page_cache->evictions);
   }
 
+  // v0.5.0 OCP hierarchy, bidirectional UCIe/AoU, TSV, forwarding & suspend stats
+  unsigned long long tot_tsv_xfers = 0, tot_tsv_wait = 0, tot_tsv_cont = 0;
+  unsigned long long tot_tx_user = 0, tot_tx_wire = 0, tot_rx_user = 0, tot_rx_wire = 0;
+  for (unsigned c = 0; c < m_num_channels; c++) {
+    tot_tsv_xfers += m_channels[c]->tsv().n_transfers;
+    tot_tsv_wait += m_channels[c]->tsv().n_wait_ticks;
+    tot_tsv_cont += m_channels[c]->tsv().n_contended_transfers;
+    tot_tx_user += m_channels[c]->link().n_tx_user_bytes;
+    tot_tx_wire += m_channels[c]->link().n_tx_wire_bytes;
+    tot_rx_user += m_channels[c]->link().n_rx_user_bytes;
+    tot_rx_wire += m_channels[c]->link().n_rx_wire_bytes;
+  }
+  const hbf_topology_t &topo0 = m_channels[0]->topology();
+  const hbf_ucie_spec_t &lspec = m_channels[0]->link().spec();
+  fprintf(simFile, "HBF OCP Hierarchy:      %s (dies/ch=%u, banks/ch=%u, planes/bank=%u, tsv/ch=%u)\n",
+          topo0.is_hierarchical() ? "Die/Bank/Plane" : "legacy-flat",
+          topo0.dies_per_channel(), topo0.banks_per_channel(),
+          topo0.planes_per_bank(), topo0.tsv_buses());
+  fprintf(simFile, "HBF UCIe/AoU Link:      SG%u (ports=%u, raw=%.1f GB/s/ch, user=%.1f GB/s/ch, eff=%.1f%%)\n",
+          lspec.speed_grade, lspec.axi_ports, lspec.raw_bw_gbps,
+          lspec.user_bw_gbps, 100.0 * lspec.flit_efficiency);
+  fprintf(simFile, "HBF Link Traffic:       RX user=%llu wire=%llu B | TX user=%llu wire=%llu B\n",
+          tot_rx_user, tot_rx_wire, tot_tx_user, tot_tx_wire);
+  if (tot_tsv_xfers > 0) {
+    fprintf(simFile, "HBF Core TSV Bus:       xfers=%llu contended=%llu wait_ticks=%llu\n",
+            tot_tsv_xfers, tot_tsv_cont, tot_tsv_wait);
+  }
+  fprintf(simFile, "HBF Host Queues:        %s | Pending Forwards=%llu (0xA missing=%llu)\n",
+          m_split_rw_queues ? "split-R/W" : "shared",
+          n_pending_write_forwards, n_pending_missing_0xA);
+  if (m_config->hbf_prog_suspend_enabled || n_prog_suspends > 0) {
+    unsigned long long tot_slice_blk = 0, tot_cap_blk = 0;
+    for (unsigned i = 0; i < m_num_subarrays; i++) {
+      if (m_subarrays[i] != NULL) {
+        tot_slice_blk += m_subarrays[i]->n_prog_suspend_blocked_slice;
+        tot_cap_blk += m_subarrays[i]->n_prog_suspend_blocked_cap;
+      }
+    }
+    fprintf(simFile, "HBF Program Suspend:    suspends=%llu resumes=%llu slice_protected=%llu cap_blocked=%llu\n",
+            n_prog_suspends, n_prog_resumes, tot_slice_blk, tot_cap_blk);
+  }
   fprintf(simFile, "==========================================================\n\n");
 }
