@@ -280,6 +280,8 @@ class hbf_controller_t {
   void print_stat(FILE *simFile);
   const hbf_ecc_model_t &ecc_model() const { return m_ecc_model; }
   const hbf_thermal_model_t &thermal_model() const { return m_thermal_model; }
+  unsigned long long pending_write_forwards() const { return n_pending_write_forwards; }
+  unsigned long long pending_missing_0xA() const { return n_pending_missing_0xA; }
   bool has_work() const;
   unsigned get_num_channels() const { return m_num_channels; }
 
@@ -417,6 +419,7 @@ class hbf_controller_t {
   struct write_buffer_entry_t {
     unsigned long long page_addr;
     std::vector<mem_fetch *> requests;
+    std::vector<mem_fetch *> waiting_reads;  // legacy RAW reads waiting behind this write
     unsigned long long first_arrival_cycle;
     unsigned long long first_arrival_tick;
     unsigned long long last_arrival_tick;

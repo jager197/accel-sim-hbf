@@ -334,6 +334,10 @@ bool hbf_controller_t::add_write_coverage(write_buffer_entry_t *entry,
 // Backpressure check
 // ============================================================================
 bool hbf_controller_t::full(bool is_write) const {
+  // OCP HBF v0.7.0 Table 34: Severe Throttling / Shutdown asserts CATTRIP and
+  // deasserts Link Layer AXI Ready to halt new Host IO admission while
+  // in-flight commands drain cleanly.
+  if (m_thermal_model.axi_ready_deasserted()) return true;
   unsigned max_q = m_config->hbf_max_outstanding;
   if (!m_split_rw_queues) {
     if (max_q == 0) return false;  // unlimited
@@ -344,6 +348,9 @@ bool hbf_controller_t::full(bool is_write) const {
   // cannot head-of-line stall GPU read issue to idle planes.
   unsigned active_reads = (unsigned)m_forward_replies.size();
   unsigned active_writes = (unsigned)m_write_buffer.size();
+  for (const auto &kv : m_write_buffer) {
+    active_reads += (unsigned)kv.second.waiting_reads.size();
+  }
   for (const auto &kv : m_mshr) {
     if (kv.second.is_write_operation)
       ++active_writes;
@@ -483,17 +490,12 @@ void hbf_controller_t::push(mem_fetch *data) {
     flush_write_buffer_entry(wb_it->first, true);
     wb_it = m_write_buffer.find(page_addr);
     if (wb_it != m_write_buffer.end()) {
-      for (auto &pending_entry : m_mshr) {
-        if (pending_entry.second.phys_page != page_addr ||
-            pending_entry.second.pending.empty())
-          continue;
-        if (pending_entry.second.pending.front()->get_is_write()) {
-          pending_entry.second.pending.push_back(data);
-          pending_entry.second.requested_bytes += data->get_data_size();
-          n_mshr_hits++;
-          return;
-        }
-      }
+      // Buffered write w2 was deferred because an older in-flight entry (w1)
+      // still occupies m_mshr[page_addr]. Queue r1 behind w2 rather than
+      // attaching to stale w1 so strict w1 -> w2 -> r1 RAW order is preserved.
+      wb_it->second.waiting_reads.push_back(data);
+      n_mshr_hits++;
+      return;
     }
   }
 
@@ -626,6 +628,12 @@ bool hbf_controller_t::flush_write_buffer_entry(unsigned long long page_addr,
   entry.first_arrival_tick = wb.first_arrival_tick;
   entry.requested_bytes = 0;
   entry.pending     = std::move(wb.requests);
+  if (!wb.waiting_reads.empty()) {
+    entry.pending.insert(entry.pending.end(),
+                         wb.waiting_reads.begin(),
+                         wb.waiting_reads.end());
+    wb.waiting_reads.clear();
+  }
   // Count partial-page programs: OCP §5.4.1 requires a FULL 4KiB page to be
   // accumulated before programming (the Base die controller aggregates
   // complete 4KiB). A flush with less data is a partial-page program — a
@@ -799,7 +807,7 @@ void hbf_controller_t::cycle() {
                   : base_tick;
               kv.second.tsv_ecc_ready_tick = tsv_done + ecc.decode_ticks;
               kv.second.op_state = OP_WAITING;
-              m_thermal_model.record_read_page(ecc.extra_sense_retries);
+              m_thermal_model.record_read_page(ecc.extra_sense_retries, ecc.ldpc_level > 0 ? ecc.extra_sense_retries : 0);
             } else {
               m_thermal_model.record_read_page(0);
               if (ch->tsv().enabled() || m_ecc_latency > 0) {
@@ -958,6 +966,21 @@ void hbf_controller_t::cycle() {
       it = m_mshr.erase(it);
     } else {
       ++it;
+    }
+  }
+
+  // Step 2b: Immediately promote any buffered write carrying deferred RAW
+  // waiting_reads as soon as its page slot in m_mshr vacates.
+  if (!m_write_buffer.empty()) {
+    std::vector<unsigned long long> raw_ready_pages;
+    for (const auto &kv : m_write_buffer) {
+      if (!kv.second.waiting_reads.empty() &&
+          m_mshr.find(kv.first) == m_mshr.end()) {
+        raw_ready_pages.push_back(kv.first);
+      }
+    }
+    for (unsigned long long p : raw_ready_pages) {
+      flush_write_buffer_entry(p, true);
     }
   }
 
@@ -1229,9 +1252,13 @@ mem_fetch *hbf_controller_t::return_queue_top() {
 }
 
 unsigned hbf_controller_t::que_length() const {
+  unsigned wb_waiting_reads = 0;
+  for (const auto &kv : m_write_buffer) {
+    wb_waiting_reads += (unsigned)kv.second.waiting_reads.size();
+  }
   return (unsigned)(m_mshr_queue.size() + m_mshr.size() +
-                    m_write_buffer.size() + m_forward_replies.size() +
-                    m_returnq->get_length());
+                    m_write_buffer.size() + wb_waiting_reads +
+                    m_forward_replies.size() + m_returnq->get_length());
 }
 
 bool hbf_controller_t::has_work() const {

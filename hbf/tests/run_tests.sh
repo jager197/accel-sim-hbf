@@ -59,9 +59,29 @@ COMMON_FLAGS=(
   "$ROOT/hbf/tests/test_v06_ecc_thermal.cc" \
   -o "$BUILD_DIR/test_v06_ecc_thermal"
 
+"$CXX" "${COMMON_FLAGS[@]}" \
+  "$ROOT/hbf/tests/test_raw_ordering.cc" \
+  "$ROOT/hbf/hbf_controller.cc" \
+  "$ROOT/hbf/hbf_subarray.cc" \
+  "$ROOT/hbf/hbf_ftl.cc" \
+  "$ROOT/hbf/hbf_page_cache.cc" \
+  "$ROOT/hbf/hbf_trace.cc" \
+  -o "$BUILD_DIR/test_raw_ordering"
+
+"$CXX" -std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter -I"$ROOT/hbf" "${SANITIZER_FLAGS[@]}" \
+  "$ROOT/hbf/tests/test_v07_libhbf.cc" \
+  -o "$BUILD_DIR/test_v07_libhbf"
+
+"$CXX" -std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter -I"$ROOT/hbf" "${SANITIZER_FLAGS[@]}" \
+  "$ROOT/hbf/tests/test_v07_hetero.cc" \
+  -o "$BUILD_DIR/test_v07_hetero"
+
 "$BUILD_DIR/test_p0_core"
 "$BUILD_DIR/test_write_coverage"
 "$BUILD_DIR/test_multistack_mapping"
 "$BUILD_DIR/test_v05_ocp"
 "$BUILD_DIR/test_v06_ecc_thermal"
+"$BUILD_DIR/test_raw_ordering"
+"$BUILD_DIR/test_v07_libhbf"
+"$BUILD_DIR/test_v07_hetero"
 echo "hbf core tests: passed (sanitize=$SANITIZE)"
