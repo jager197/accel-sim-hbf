@@ -3,7 +3,7 @@
 [English](README.md) | [简体中文](README_CN.md)
 
 HBF-Sim is a configurable GPU–high-bandwidth-flash simulator built on
-Accel-Sim/GPGPU-Sim. It connects GPU execution to NAND page service, making it
+Accel-Sim. It connects GPU execution to NAND page service, making it
 possible to study how memory placement, request coalescing, controller scheduling,
 and flash parallelism affect GPU performance.
 
@@ -88,7 +88,6 @@ Run `make help` to list the main entry points.
 - [Installation and build](artifact/README.md)
 - [Experiments and workloads](experiments/README.md)
 - [Detailed evaluation and Qwen capture/replay](artifact/ARTIFACT_EVALUATION.md)
-- [Validation notes](artifact/VERIFICATION.md)
 
 ## Acknowledgments and license
 
