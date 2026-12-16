@@ -723,7 +723,7 @@ index 4994577c..7767fc84 100644
  include $(OUTPUT_DIR)/Makefile.makedepend
 -
 diff --git a/src/gpgpu-sim/gpu-sim.cc b/src/gpgpu-sim/gpu-sim.cc
-index 9055502c..eb180e50 100644
+index 9055502c..f3fcb974 100644
 --- a/src/gpgpu-sim/gpu-sim.cc
 +++ b/src/gpgpu-sim/gpu-sim.cc
 @@ -51,6 +51,7 @@
@@ -734,7 +734,7 @@ index 9055502c..eb180e50 100644
  #include "shader.h"
  #include "stat-tool.h"
  
-@@ -322,6 +323,189 @@ void memory_config::reg_options(class OptionParser *opp) {
+@@ -322,6 +323,341 @@ void memory_config::reg_options(class OptionParser *opp) {
    // SST mode activate
    option_parser_register(opp, "-SST_mode", OPT_BOOL, &SST_mode, "SST mode",
                           "0");
@@ -921,10 +921,162 @@ index 9055502c..eb180e50 100644
 +                         "Trace level: 0=off, 1=lifecycle, 2=flush each event (default 0)",
 +                         "0");
 +
++  // v0.5.0: OCP HBF v0.7.0 hierarchy, UCIe/AoU link, split queues, forwarding, suspend
++  option_parser_register(opp, "-gpgpu_hbf_speed_grade", OPT_UINT32,
++                         &hbf_speed_grade,
++                         "OCP UCIe speed grade: 0=legacy BW, 1=SG1(8GT/s), 2=SG2(16GT/s), 3=SG3(32GT/s)",
++                         "0");
++  option_parser_register(opp, "-gpgpu_hbf_axi_ports", OPT_UINT32,
++                         &hbf_axi_ports,
++                         "Virtual AXI ports per host channel: 1, 2, or 4 (default 4)",
++                         "4");
++  option_parser_register(opp, "-gpgpu_hbf_ucie_link_overhead", OPT_UINT32,
++                         &hbf_ucie_link_overhead,
++                         "UCIe Format-6 link-layer overhead bytes: 10(75.0%%) or 15(73.4%%)",
++                         "10");
++  option_parser_register(opp, "-gpgpu_hbf_dies_per_channel", OPT_UINT32,
++                         &hbf_dies_per_channel,
++                         "NAND dies per host channel (default 4)",
++                         "4");
++  option_parser_register(opp, "-gpgpu_hbf_banks_per_channel", OPT_UINT32,
++                         &hbf_banks_per_channel,
++                         "NAND banks per host channel (default 16)",
++                         "16");
++  option_parser_register(opp, "-gpgpu_hbf_planes_per_bank", OPT_UINT32,
++                         &hbf_planes_per_bank,
++                         "Independent planes per bank: 0=legacy flat subarrays, >0=OCP hierarchy",
++                         "0");
++  option_parser_register(opp, "-gpgpu_hbf_tsv_channels", OPT_UINT32,
++                         &hbf_tsv_channels,
++                         "Core TSV data buses per host channel: 0=off, 2=OCP default",
++                         "0");
++  option_parser_register(opp, "-gpgpu_hbf_tsv_bw_gbps", OPT_DOUBLE,
++                         &hbf_tsv_bw_gbps,
++                         "Bandwidth per Core TSV data bus in GB/s (default 128.0)",
++                         "128.0");
++  option_parser_register(opp, "-gpgpu_hbf_ecc_latency", OPT_UINT32,
++                         &hbf_ecc_latency,
++                         "Base-die ECC decode latency in DRAM ticks (default 0)",
++                         "0");
++  option_parser_register(opp, "-gpgpu_hbf_cmd_decode_latency", OPT_UINT32,
++                         &hbf_cmd_decode_latency,
++                         "Base-die command decode latency in DRAM ticks (default 0)",
++                         "0");
++  option_parser_register(opp, "-gpgpu_hbf_mocs_credits", OPT_UINT32,
++                         &hbf_mocs_credits,
++                         "Per-channel MOCS command credits (0=unlimited)",
++                         "0");
++  option_parser_register(opp, "-gpgpu_hbf_split_rw_queues", OPT_BOOL,
++                         &hbf_split_rw_queues,
++                         "Split Host read and write admission queues (default 0=shared)",
++                         "0");
++  option_parser_register(opp, "-gpgpu_hbf_max_outstanding_reads", OPT_UINT32,
++                         &hbf_max_outstanding_reads,
++                         "Dedicated read admission slots when split queues enabled (0=max_outstanding)",
++                         "0");
++  option_parser_register(opp, "-gpgpu_hbf_pending_forwarding", OPT_BOOL,
++                         &hbf_pending_forwarding,
++                         "Enable OCP Pending Write Forwarding & 0xA missing-fragment status (default 0)",
++                         "0");
++  option_parser_register(opp, "-gpgpu_hbf_prog_suspend_enabled", OPT_BOOL,
++                         &hbf_prog_suspend_enabled,
++                         "Enable bounded NAND Program Suspend/Resume (default 0)",
++                         "0");
++  option_parser_register(opp, "-gpgpu_hbf_prog_suspend_latency", OPT_UINT32,
++                         &hbf_prog_suspend_latency,
++                         "Program suspend entry overhead in DRAM ticks (default 5000)",
++                         "5000");
++  option_parser_register(opp, "-gpgpu_hbf_prog_resume_latency", OPT_UINT32,
++                         &hbf_prog_resume_latency,
++                         "Program resume overhead in DRAM ticks (default 5000)",
++                         "5000");
++  option_parser_register(opp, "-gpgpu_hbf_prog_min_slice", OPT_UINT32,
++                         &hbf_prog_min_slice,
++                         "Minimum uninterrupted program ticks before suspend (default 25000)",
++                         "25000");
++  option_parser_register(opp, "-gpgpu_hbf_prog_max_suspends", OPT_UINT32,
++                         &hbf_prog_max_suspends,
++                         "Max suspends per program op (0=bounded only by min_slice)",
++                         "0");
++  // v0.6.0 LDPC ECC / Read Retry options
++  option_parser_register(opp, "-gpgpu_hbf_ecc_enabled", OPT_BOOL,
++                         &hbf_ecc_enabled,
++                         "Enable LDPC ECC, RBER & Read Retry model (0=off, 1=on)",
++                         "0");
++  option_parser_register(opp, "-gpgpu_hbf_ecc_oob_bytes", OPT_UINT32,
++                         &hbf_ecc_oob_bytes,
++                         "LDPC OOB parity bytes per 4KiB page over Core TSV (default 512)",
++                         "512");
++  option_parser_register(opp, "-gpgpu_hbf_ecc_hard_latency", OPT_UINT32,
++                         &hbf_ecc_hard_latency,
++                         "Hard-decision LDPC decode latency in DRAM ticks (default 100)",
++                         "100");
++  option_parser_register(opp, "-gpgpu_hbf_ecc_soft_latency", OPT_UINT32,
++                         &hbf_ecc_soft_latency,
++                         "Extra soft-decision LDPC latency per retry step in DRAM ticks (default 250)",
++                         "250");
++  option_parser_register(opp, "-gpgpu_hbf_ecc_max_retries", OPT_UINT32,
++                         &hbf_ecc_max_retries,
++                         "Max Read Retry voltage shifts before UECC (default 4)",
++                         "4");
++  option_parser_register(opp, "-gpgpu_hbf_ecc_initial_pec", OPT_UINT32,
++                         &hbf_ecc_initial_pec,
++                         "Initial block P/E cycle age for ECC/RBER sweeps (default 0)",
++                         "0");
++  option_parser_register(opp, "-gpgpu_hbf_ecc_reclaim_reads", OPT_UINT32,
++                         &hbf_ecc_reclaim_reads,
++                         "Per-block read-disturb threshold triggering Read Reclaim (default 1000000)",
++                         "1000000");
++  // v0.6.0 Energy, Package RC Thermal Network & OCP Table 34 Throttling
++  option_parser_register(opp, "-gpgpu_hbf_thermal_enabled", OPT_BOOL,
++                         &hbf_thermal_enabled,
++                         "Enable event energy, RC thermal network & OCP 4-state throttling (0=off, 1=on)",
++                         "0");
++  option_parser_register(opp, "-gpgpu_hbf_ambient_temp_c", OPT_DOUBLE,
++                         &hbf_ambient_temp_c,
++                         "Ambient/cold-plate temperature in C (default 40.0)",
++                         "40.0");
++  option_parser_register(opp, "-gpgpu_hbf_initial_temp_c", OPT_DOUBLE,
++                         &hbf_initial_temp_c,
++                         "Initial HBF stack temperature in C (default 45.0)",
++                         "45.0");
++  option_parser_register(opp, "-gpgpu_hbf_gpu_coupling_c", OPT_DOUBLE,
++                         &hbf_gpu_coupling_c,
++                         "Lateral package temperature offset from co-packaged GPU/HBM in C (default 18.0)",
++                         "18.0");
++  option_parser_register(opp, "-gpgpu_hbf_r_th", OPT_DOUBLE,
++                         &hbf_r_th,
++                         "HBF stack thermal resistance R_th in C/W (default 0.75)",
++                         "0.75");
++  option_parser_register(opp, "-gpgpu_hbf_c_th", OPT_DOUBLE,
++                         &hbf_c_th,
++                         "HBF stack thermal capacitance C_th in J/C (default 0.35)",
++                         "0.35");
++  option_parser_register(opp, "-gpgpu_hbf_idle_power_w", OPT_DOUBLE,
++                         &hbf_idle_power_w,
++                         "HBF base-die idle/leakage power in W (default 4.5)",
++                         "4.5");
++  option_parser_register(opp, "-gpgpu_hbf_therm_t_light", OPT_DOUBLE,
++                         &hbf_therm_t_light,
++                         "OCP Table 34 LIGHT throttle temperature threshold in C (default 70.0)",
++                         "70.0");
++  option_parser_register(opp, "-gpgpu_hbf_therm_t_heavy", OPT_DOUBLE,
++                         &hbf_therm_t_heavy,
++                         "OCP Table 34 HEAVY throttle temperature threshold in C (default 80.0)",
++                         "80.0");
++  option_parser_register(opp, "-gpgpu_hbf_therm_t_critical", OPT_DOUBLE,
++                         &hbf_therm_t_critical,
++                         "OCP Table 34 CRITICAL throttle temperature threshold in C (default 88.0)",
++                         "88.0");
++  option_parser_register(opp, "-gpgpu_hbf_therm_update_ticks", OPT_UINT32,
++                         &hbf_therm_update_ticks,
++                         "Thermal RC ODE integration cadence in DRAM ticks (default 1000)",
++                         "1000");
++
    m_address_mapping.addrdec_setoption(opp);
  }
  
-@@ -1012,19 +1196,28 @@ gpgpu_sim::gpgpu_sim(const gpgpu_sim_config &config, gpgpu_context *ctx)
+@@ -1012,19 +1348,28 @@ gpgpu_sim::gpgpu_sim(const gpgpu_sim_config &config, gpgpu_context *ctx)
    partiton_replys_in_parallel = 0;
    partiton_replys_in_parallel_total = 0;
    last_streamID = -1;
@@ -954,7 +1106,7 @@ index 9055502c..eb180e50 100644
        for (unsigned p = 0;
             p < m_memory_config->m_n_sub_partition_per_memory_channel; p++) {
          unsigned submpid =
-@@ -1037,6 +1230,8 @@ gpgpu_sim::gpgpu_sim(const gpgpu_sim_config &config, gpgpu_context *ctx)
+@@ -1037,6 +1382,8 @@ gpgpu_sim::gpgpu_sim(const gpgpu_sim_config &config, gpgpu_context *ctx)
      icnt_wrapper_init();
      icnt_create(m_shader_config->n_simt_clusters,
                  m_memory_config->m_n_mem_sub_partition);
@@ -963,7 +1115,7 @@ index 9055502c..eb180e50 100644
    }
    time_vector_create(NUM_MEM_REQ_STAT);
    fprintf(stdout,
-@@ -2005,6 +2200,27 @@ void gpgpu_sim::cycle() {
+@@ -2005,6 +2352,27 @@ void gpgpu_sim::cycle() {
    partiton_replys_in_parallel += partiton_replys_in_parallel_per_cycle;
  
    if (clock_mask & DRAM) {
@@ -992,7 +1144,7 @@ index 9055502c..eb180e50 100644
        if (m_memory_config->simple_dram_model)
          m_memory_partition_unit[i]->simple_dram_model_cycle();
 diff --git a/src/gpgpu-sim/gpu-sim.h b/src/gpgpu-sim/gpu-sim.h
-index 98e52f4d..ee811f99 100644
+index 98e52f4d..dff13316 100644
 --- a/src/gpgpu-sim/gpu-sim.h
 +++ b/src/gpgpu-sim/gpu-sim.h
 @@ -44,6 +44,8 @@
@@ -1004,7 +1156,53 @@ index 98e52f4d..ee811f99 100644
  // constants for statistics printouts
  #define GPU_RSTAT_SHD_INFO 0x1
  #define GPU_RSTAT_BW_STAT 0x2
-@@ -307,6 +309,39 @@ class memory_config {
+@@ -217,6 +219,45 @@ class memory_config {
+     gpgpu_dram_timing_opt = NULL;
+     gpgpu_L2_queue_config = NULL;
+     gpgpu_ctx = ctx;
++    // v0.5.0 safe defaults for standalone unit tests
++    hbf_speed_grade = 0;
++    hbf_axi_ports = 4;
++    hbf_ucie_link_overhead = 10;
++    hbf_dies_per_channel = 4;
++    hbf_banks_per_channel = 16;
++    hbf_planes_per_bank = 0;
++    hbf_tsv_channels = 0;
++    hbf_tsv_bw_gbps = 128.0;
++    hbf_ecc_latency = 0;
++    hbf_cmd_decode_latency = 0;
++    hbf_mocs_credits = 0;
++    hbf_split_rw_queues = false;
++    hbf_max_outstanding_reads = 0;
++    hbf_pending_forwarding = false;
++    hbf_prog_suspend_enabled = false;
++    hbf_prog_suspend_latency = 5000;
++    hbf_prog_resume_latency = 5000;
++    hbf_prog_min_slice = 25000;
++    hbf_prog_max_suspends = 0;
++    // v0.6.0 ECC & Thermal defaults (opt-in, backward-compatible)
++    hbf_ecc_enabled = false;
++    hbf_ecc_oob_bytes = 512;
++    hbf_ecc_hard_latency = 100;
++    hbf_ecc_soft_latency = 250;
++    hbf_ecc_max_retries = 4;
++    hbf_ecc_initial_pec = 0;
++    hbf_ecc_reclaim_reads = 1000000;
++    hbf_thermal_enabled = false;
++    hbf_ambient_temp_c = 40.0;
++    hbf_initial_temp_c = 45.0;
++    hbf_gpu_coupling_c = 18.0;
++    hbf_r_th = 0.75;
++    hbf_c_th = 0.35;
++    hbf_idle_power_w = 4.5;
++    hbf_therm_t_light = 70.0;
++    hbf_therm_t_heavy = 80.0;
++    hbf_therm_t_critical = 88.0;
++    hbf_therm_update_ticks = 1000;
+   }
+   void init() {
+     assert(gpgpu_dram_timing_opt);
+@@ -307,6 +348,45 @@ class memory_config {
      m_address_mapping.init(m_n_mem, m_n_sub_partition_per_memory_channel);
      m_L2_config.init(&m_address_mapping);
  
@@ -1025,6 +1223,12 @@ index 98e52f4d..ee811f99 100644
 +              "HBF: using experimental per-stack channel count %u (>16).\n",
 +              hbf_num_channels);
 +    }
++    if (hbf_planes_per_bank > 0) {
++      if (hbf_banks_per_channel == 0) hbf_banks_per_channel = 16;
++      if (hbf_dies_per_channel == 0) hbf_dies_per_channel = 4;
++      unsigned expected = hbf_num_channels * hbf_banks_per_channel * hbf_planes_per_bank;
++      if (hbf_num_subarrays < expected) hbf_num_subarrays = expected;
++    }
 +    if (hbf_num_subarrays > 0 && hbf_num_channels > hbf_num_subarrays) {
 +      fprintf(stderr,
 +              "HBF: channel count %u exceeds subarray count %u; clamping.\n",
@@ -1044,7 +1248,7 @@ index 98e52f4d..ee811f99 100644
      m_valid = true;
  
      sscanf(write_queue_size_opt, "%d:%d:%d",
-@@ -401,6 +436,90 @@ class memory_config {
+@@ -401,6 +481,132 @@ class memory_config {
    bool m_perf_sim_memcpy;
    bool simple_dram_model;
    bool SST_mode;
@@ -1125,6 +1329,48 @@ index 98e52f4d..ee811f99 100644
 +  char *hbf_trace_file;               // empty disables CSV trace
 +  int hbf_trace_level;               // 0=off, 1=lifecycle, 2=flush each event
 +
++  // v0.5.0: OCP HBF v0.7.0 hierarchy, full-duplex UCIe/AoU, split R/W queues,
++  // Pending Write Forwarding (0xA), and bounded Program Suspend/Resume.
++  unsigned hbf_speed_grade;          // 0=legacy BW, 1=SG1, 2=SG2, 3=SG3
++  unsigned hbf_axi_ports;            // 1, 2, or 4 virtual AXI ports/channel
++  unsigned hbf_ucie_link_overhead;   // Format-6 link-layer bytes (10->75.0%, 15->73.4%)
++  unsigned hbf_dies_per_channel;     // NAND dies per host channel (default 4)
++  unsigned hbf_banks_per_channel;    // Banks per host channel (default 16)
++  unsigned hbf_planes_per_bank;      // 0=legacy flat subarrays, >0=independent planes/bank
++  unsigned hbf_tsv_channels;         // 0=off, >0=Core TSV buses per host channel
++  double hbf_tsv_bw_gbps;            // Per-Core-TSV bus bandwidth (GB/s)
++  unsigned hbf_ecc_latency;          // Base-die ECC decode latency (DRAM ticks)
++  unsigned hbf_cmd_decode_latency;   // Base-die command decode latency (DRAM ticks)
++  unsigned hbf_mocs_credits;         // Per-channel MOCS command limit (0=unlimited)
++  bool hbf_split_rw_queues;          // Split Host read/write admission queues
++  unsigned hbf_max_outstanding_reads;// Read admission budget when split (0=hbf_max_outstanding)
++  bool hbf_pending_forwarding;       // OCP Pending Write Forwarding + 0xA missing fragment
++  bool hbf_prog_suspend_enabled;     // Bounded NAND Program Suspend/Resume
++  unsigned hbf_prog_suspend_latency; // tSUSP overhead (DRAM ticks)
++  unsigned hbf_prog_resume_latency;  // tRES overhead (DRAM ticks)
++  unsigned hbf_prog_min_slice;       // Min uninterrupted program ticks before next suspend
++  unsigned hbf_prog_max_suspends;    // Max suspends per program (0=bounded only by min_slice)
++
++  // v0.6.0 LDPC ECC / RBER / Read Retry & Power/Thermal Throttling
++  bool hbf_ecc_enabled;
++  unsigned hbf_ecc_oob_bytes;
++  unsigned hbf_ecc_hard_latency;
++  unsigned hbf_ecc_soft_latency;
++  unsigned hbf_ecc_max_retries;
++  unsigned hbf_ecc_initial_pec;
++  unsigned hbf_ecc_reclaim_reads;
++  bool hbf_thermal_enabled;
++  double hbf_ambient_temp_c;
++  double hbf_initial_temp_c;
++  double hbf_gpu_coupling_c;
++  double hbf_r_th;
++  double hbf_c_th;
++  double hbf_idle_power_w;
++  double hbf_therm_t_light;
++  double hbf_therm_t_heavy;
++  double hbf_therm_t_critical;
++  unsigned hbf_therm_update_ticks;
++
 +  // Check if an address falls in the HBF range
 +  bool is_hbf_addr(new_addr_type addr) const {
 +    if (!hbf_enabled) return false;
@@ -1135,7 +1381,7 @@ index 98e52f4d..ee811f99 100644
    gpgpu_context *gpgpu_ctx;
  };
  
-@@ -444,6 +563,7 @@ class gpgpu_sim_config : public power_config,
+@@ -444,6 +650,7 @@ class gpgpu_sim_config : public power_config,
      m_valid = true;
    }
    unsigned get_core_freq() const { return core_freq; }
@@ -1143,7 +1389,7 @@ index 98e52f4d..ee811f99 100644
    unsigned num_shader() const { return m_shader_config.num_shader(); }
    unsigned num_cluster() const { return m_shader_config.n_simt_clusters; }
    unsigned get_max_concurrent_kernel() const { return max_concurrent_kernel; }
-@@ -690,6 +810,8 @@ class gpgpu_sim : public gpgpu_t {
+@@ -690,6 +897,8 @@ class gpgpu_sim : public gpgpu_t {
    class simt_core_cluster **m_cluster;
    class memory_partition_unit **m_memory_partition_unit;
    class memory_sub_partition **m_memory_sub_partition;
