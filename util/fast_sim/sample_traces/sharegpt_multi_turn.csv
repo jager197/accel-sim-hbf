@@ -1,0 +1,11 @@
+# Sample multi-turn / shared-prefix LLM serving workload trace
+# Columns: req_id,arrival_ms,prompt_tokens,output_tokens,shared_prefix_tokens,prefix_group_id
+req_id,arrival_ms,prompt_tokens,output_tokens,shared_prefix_tokens,prefix_group_id
+1,0.0,1024,16,512,1
+2,4.5,1024,16,512,1
+3,12.0,1536,20,512,1
+4,18.0,768,16,256,2
+5,25.5,1280,16,256,2
+6,33.0,2048,24,1024,3
+7,41.0,2048,24,1024,3
+8,50.0,1024,16,0,0

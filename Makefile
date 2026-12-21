@@ -5,10 +5,11 @@ RUN_TAG ?=
 MAX_PAR ?= 1
 SUITE ?= core
 .DEFAULT_GOAL := help
-.PHONY: help bootstrap bootstrap-check build test test-tools artifact-check reproduce-smoke trace-smoke paper-plan reproduce-paper setup-mqsim figures container
+.PHONY: help bootstrap bootstrap-check build build-fast test test-tools artifact-check reproduce-smoke trace-smoke paper-plan reproduce-paper setup-mqsim figures container
 help:
 	@printf '%s\n' 'HBF-Sim:' \
 	 '  make bootstrap / build / test / artifact-check' \
+	 '  make build-fast          standalone fast LLM/trace simulator (no nvcc)' \
 	 '  make test-tools          checks requiring Python only' \
 	 '  make paper-plan          current experiment coverage and commands' \
 	 '  make setup-mqsim         install pinned external comparison dependency' \
@@ -22,6 +23,8 @@ bootstrap-check artifact-check:
 	@scripts/bootstrap.sh --check-only
 build:
 	@CUDA_INSTALL_PATH="$${CUDA_INSTALL_PATH:-/usr/local/cuda}" JOBS="$(JOBS)" scripts/build.sh
+build-fast:
+	@scripts/build_fast.sh
 test:
 	@PYTHON="$(PYTHON)" scripts/test.sh
 test-tools:

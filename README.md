@@ -72,6 +72,31 @@ timing, cache, mapping, and scheduler options. Additional workloads and analysis
 commands are available in the [experiment guide](experiments/README.md).
 Run `make help` to list the main entry points.
 
+## Fast LLM serving & trace replay (`hbf-fast-sim`)
+
+For rapid exploration of HBM–HBF access paradigms, tensor/KV data layouts,
+prefetching policies, and memory traces without building `nvcc`/GPGPU-Sim:
+
+```bash
+make build-fast
+./build/hbf-fast-sim --list-models
+python3 util/fast_sim/run_demo_sweeps.py --suite all
+```
+
+You can also extract global-memory accesses from Accel-Sim `.traceg`/`.traceg.xz`
+traces and replay them directly through the event-driven `libhbf` + `HeteroMemMgr`
+backend:
+
+```bash
+python3 util/fast_sim/extract_traceg_mem.py \
+  --input artifact/inputs/lud/kernel-8.traceg \
+  --output /tmp/lud_mem.csv
+./build/hbf-fast-sim trace-replay --trace /tmp/lud_mem.csv --layout page_stripe
+```
+
+See [util/fast_sim/README_CN.md](util/fast_sim/README_CN.md) for CLI options,
+custom request/router/memory trace CSV schemas, and extension hooks.
+
 ## Repository layout
 
 | Directory | Contents |
@@ -80,6 +105,7 @@ Run `make help` to list the main entry points.
 | `gpu-simulator/` | Accel-Sim frontend and GPGPU-Sim integration |
 | `experiments/` | Example workloads and experiment runners |
 | `artifact/` | Build inputs, sample traces, reference data, and guides |
+| `util/fast_sim/` | Standalone fast LLM serving & trace-replay toolkit |
 | `util/traces/` | Trace validation and address remapping |
 | `scripts/` | Installation, build, and verification helpers |
 

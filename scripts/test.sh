@@ -5,6 +5,7 @@ PYTHON="${PYTHON:-python3}"
 case "${1:-}" in ''|--tools-only) ;; *) exit 2 ;; esac
 "$PYTHON" "$ROOT/scripts/check_release.py"
 "$PYTHON" -m unittest discover -s "$ROOT/util/traces/tests" -p test_trace_tools.py -q
+"$PYTHON" -m unittest discover -s "$ROOT/util/fast_sim/tests" -p test_fast_sim_tools.py -q
 "$PYTHON" "$ROOT/experiments/reproduce.py" --plan --suite all >/dev/null
 tmp_run="$(mktemp -d)"
 trap 'rm -rf "$tmp_run"' EXIT
@@ -61,6 +62,8 @@ grep -q '^repo_head=' "$tmp/provenance.env"
 grep -q 'Makefile' "$tmp/inputs.sha256"
 
 if [[ "${1:-}" != --tools-only ]]; then
+  "$ROOT/scripts/build_fast.sh" >/dev/null
+  "$ROOT/build/hbf-fast-sim" --list-models >/dev/null
   "$ROOT/hbf/tests/run_tests.sh"
 fi
 echo "test: release checks passed"

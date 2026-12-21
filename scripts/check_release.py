@@ -30,7 +30,7 @@ def main() -> None:
         p=ROOT/name
         if name.startswith(('paper/','docs/')):raise ValueError('private directory is tracked: '+name)
         if p.is_file() and p.stat().st_size>=50*1024*1024:raise ValueError('oversized source artifact: '+name)
-        if name.startswith(('scripts/','experiments/','artifact/figures/','util/traces/','util/hbf/')):
+        if name.startswith(('scripts/','experiments/','artifact/figures/','util/traces/','util/hbf/','util/fast_sim/')):
             if p.suffix=='.py':ast.parse(p.read_text(),filename=name)
             if p.suffix=='.sh':subprocess.run(['bash','-n',str(p)],check=True)
             if p.suffix in ('.py','.sh','.config') and ('/'+'inspire'+'/') in p.read_text():raise ValueError('host-specific path in '+name)

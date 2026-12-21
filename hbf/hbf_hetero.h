@@ -41,10 +41,11 @@
 namespace libhbf {
 
 enum class AccessParadigm : uint8_t {
-  FLAT_PEER = 0,       // Paradigm 1: Direct-mapped physical addresses
-  VIRTUAL_PAGING = 1,  // Paradigm 2: Virtual memory demand paging (HBF <-> HBM)
-  TIERED_CACHE = 1,    // Backward-compatible alias for VIRTUAL_PAGING
-  ASYNC_PREFETCH = 2   // Paradigm 3: Software/GPU-driven explicit IO prefetch into HBM
+  FLAT_PEER = 0,        // Paradigm 1: Direct-mapped physical addresses
+  VIRTUAL_PAGING = 1,   // Paradigm 2: Virtual memory demand paging (HBF <-> HBM)
+  TIERED_CACHE = 1,     // Backward-compatible alias for VIRTUAL_PAGING
+  ASYNC_PREFETCH = 2,   // Paradigm 3a: Software/GPU-driven explicit IO migration into HBM DRAM
+  BASE_DIE_STAGING = 3  // Paradigm 3b: Off-chip Base-Die SRAM staging buffer (SlipStream / H3)
 };
 
 enum class PackagingTopology : uint8_t {
@@ -98,10 +99,16 @@ struct HeteroConfig {
   uint64_t cache_capacity_blocks = 0;
   WritePolicy write_policy = WritePolicy::LAZY_WRITEBACK;
 
-  // Paradigm 3 (Software-Driven Async Prefetch / Migration) parameters
+  // Paradigm 3a (Software-Driven Async Prefetch / Migration into HBM DRAM)
   uint64_t prefetch_buffer_blocks = 16384;
   double sw_launch_overhead_ns = 0.0;        // 0 ns for GPU-initiated Copy List; e.g. 25 us for CPU CE
   bool interference_aware_hbm_sched = true;  // Deprioritize migration writes behind SM demand reads
+
+  // Paradigm 3b (Off-Chip Base-Die SRAM Staging Buffer: SlipStream vs H3)
+  uint64_t staging_buffer_frames = 10240;    // Default 40 MiB (10,240 x 4 KiB; 16 MiB = 4,096)
+  uint64_t sshr_max_inflight_pages = 9720;   // Per-GPU SSHR tracking window (~90 pages/SM x 108 SMs)
+  bool staging_demand_paced = true;          // true = SlipStream SSHR pacing; false = H3 unpaced stream
+  double base_die_sram_lat_ns = 45.0;        // Off-chip HBM Base-Die SRAM round-trip latency (ns)
 
   uint32_t effective_page_bytes() const {
     uint32_t sz = (cache_block_bytes > 0) ? cache_block_bytes : page_size_bytes;
@@ -120,6 +127,7 @@ struct HeteroRequest {
   TensorRegion region = TensorRegion::EXPERT_WEIGHTS;
   double arrival_ns = 0.0;
   uint64_t user_tag = 0;
+  bool pinned_in_hbm = false;  // Optional per-tensor override (e.g. pinned hot experts)
 };
 
 struct HeteroCompletion {
@@ -158,6 +166,10 @@ struct HeteroStats {
   uint64_t tlb_shootdowns = 0;
   uint64_t dirty_swapouts = 0;
   double total_fault_overhead_ns = 0.0;
+  // Base-die SRAM staging statistics (SlipStream / H3)
+  uint64_t staging_hits = 0;
+  uint64_t staging_premature_evictions = 0;
+  uint64_t staging_refetches = 0;
 
   double mean_read_lat_ns = 0.0;
   double p50_read_lat_ns = 0.0;
@@ -289,6 +301,8 @@ class HeteroMemMgr {
     m_page_faults = m_major_page_faults = m_minor_page_faults = 0;
     m_tlb_shootdowns = 0;
     m_total_fault_overhead_ns = 0.0;
+    m_staging_hits = m_staging_premature_evictions = m_staging_refetches = 0;
+    m_staging_unconsumed_cnt = 0;
     m_first_arrival_ns = 1e30;
     m_last_complete_ns = 0.0;
     m_read_lats.clear();
@@ -300,14 +314,24 @@ class HeteroMemMgr {
     m_prefetch_lru.clear();
     m_prefetch_lru_pos.clear();
     m_prefetch_waiters.clear();
+    m_staging_map.clear();
+    m_staging_fifo.clear();
+    m_staging_waiters.clear();
+    m_evicted_unconsumed_set.clear();
   }
 
   const HeteroConfig &config() const { return m_cfg; }
   HbfDevice &hbf() { return m_hbf; }
   const HbfDevice &hbf() const { return m_hbf; }
+  uint64_t hbm_hits_count() const { return m_hbm_hits; }
+  uint64_t hbf_misses_count() const { return m_hbf_misses; }
 
-  // Software/GPU-driven Async Prefetch / Migration (Paradigm 3: ASYNC_PREFETCH).
+  // Software/GPU-driven Async Prefetch / Migration (ASYNC_PREFETCH or BASE_DIE_STAGING).
   void issue_prefetch(uint64_t addr, uint32_t bytes, double issue_ns) {
+    if (m_cfg.paradigm == AccessParadigm::BASE_DIE_STAGING) {
+      issue_base_die_stage(addr, bytes, issue_ns);
+      return;
+    }
     uint32_t blk_sz = m_cfg.effective_page_bytes();
     uint64_t b0 = addr / blk_sz;
     uint64_t b1 = (addr + bytes + blk_sz - 1) / blk_sz;
@@ -381,11 +405,20 @@ class HeteroMemMgr {
       case AccessParadigm::ASYNC_PREFETCH:
         handle_async_prefetch(req, std::move(cb));
         break;
+      case AccessParadigm::BASE_DIE_STAGING:
+        handle_base_die_staging(req, std::move(cb));
+        break;
     }
     return req.req_id;
   }
 
   void finish() { m_hbf.run_all(); }
+
+  bool step_one_event() { return m_hbf.step_one_event(); }
+
+  void advance_to(double target_ns) {
+    if (target_ns > m_hbf.now_ns()) m_hbf.run_until(target_ns);
+  }
 
   HeteroStats stats() const {
     HeteroStats s = {};
@@ -406,6 +439,9 @@ class HeteroMemMgr {
     s.tlb_shootdowns = m_tlb_shootdowns;
     s.dirty_swapouts = m_dirty_writebacks;
     s.total_fault_overhead_ns = m_total_fault_overhead_ns;
+    s.staging_hits = m_staging_hits;
+    s.staging_premature_evictions = m_staging_premature_evictions;
+    s.staging_refetches = m_staging_refetches;
     s.hbm_rw_turnarounds = m_hbm.n_rw_turnarounds;
     s.hbm_row_misses = m_hbm.n_row_misses;
     s.hbm_energy_j = m_hbm.total_energy_nj * 1e-9;
@@ -468,6 +504,11 @@ class HeteroMemMgr {
     return sorted[idx];
   }
 
+  bool req_mapped_to_hbf(const HeteroRequest &req) const {
+    if (req.pinned_in_hbm) return false;
+    return region_mapped_to_hbf(req.region);
+  }
+
   bool region_mapped_to_hbf(TensorRegion reg) const {
     switch (reg) {
       case TensorRegion::DENSE_WEIGHTS:  return m_cfg.place_dense_in_hbf;
@@ -512,7 +553,7 @@ class HeteroMemMgr {
 
   // Paradigm 1: Flat / Direct-Mapped Physical Addressing
   void handle_flat_peer(const HeteroRequest &req, HeteroCallback cb) {
-    if (!region_mapped_to_hbf(req.region)) {
+    if (!req_mapped_to_hbf(req)) {
       m_hbm_hits++;
       double done = m_hbm.access(req.addr, req.bytes, req.op == OpType::WRITE, req.arrival_ns);
       complete_demand(req, cb, true, false, false, false, done);
@@ -618,7 +659,7 @@ class HeteroMemMgr {
 
   void handle_virtual_paging(const HeteroRequest &req, HeteroCallback cb) {
     // Non-HBF pinned regions (e.g. pinned activations / dense weights) remain permanently in HBM
-    if (!region_mapped_to_hbf(req.region)) {
+    if (!req_mapped_to_hbf(req)) {
       m_hbm_hits++;
       double done = m_hbm.access(req.addr, req.bytes, req.op == OpType::WRITE, req.arrival_ns);
       complete_demand(req, cb, true, false, false, false, done);
@@ -731,7 +772,7 @@ class HeteroMemMgr {
   }
 
   void handle_async_prefetch(const HeteroRequest &req, HeteroCallback cb) {
-    if (!region_mapped_to_hbf(req.region)) {
+    if (!req_mapped_to_hbf(req)) {
       m_hbm_hits++;
       double done = m_hbm.access(req.addr, req.bytes, req.op == OpType::WRITE, req.arrival_ns);
       complete_demand(req, cb, true, false, false, false, done);
@@ -796,6 +837,161 @@ class HeteroMemMgr {
     });
   }
 
+  // Paradigm 3b: Off-Chip Base-Die SRAM Staging Buffer (SlipStream vs H3)
+  struct StagingEntry {
+    double ready_ns = std::numeric_limits<double>::infinity();
+    bool consumed = false;
+    bool was_evicted_unconsumed = false;
+    std::list<uint64_t>::iterator fifo_it;
+  };
+
+  void evict_one_staging_slot(bool prefer_consumed) {
+    if (m_staging_fifo.empty()) return;
+    if (prefer_consumed) {
+      // SlipStream consume-once recycling: free already-consumed pages first
+      for (auto it = m_staging_fifo.rbegin(); it != m_staging_fifo.rend(); ++it) {
+        uint64_t cand = *it;
+        auto mit = m_staging_map.find(cand);
+        if (mit != m_staging_map.end() && mit->second.consumed) {
+          m_staging_fifo.erase(mit->second.fifo_it);
+          m_staging_map.erase(mit);
+          return;
+        }
+      }
+    }
+    uint64_t victim = m_staging_fifo.back();
+    m_staging_fifo.pop_back();
+    auto mit = m_staging_map.find(victim);
+    if (mit != m_staging_map.end()) {
+      if (!mit->second.consumed) {
+        m_staging_premature_evictions++;
+        if (m_staging_unconsumed_cnt > 0) m_staging_unconsumed_cnt--;
+        m_evicted_unconsumed_set[victim] = true;
+      }
+      m_staging_map.erase(mit);
+    }
+  }
+
+  void issue_base_die_stage(uint64_t addr, uint32_t bytes, double issue_ns) {
+    uint32_t blk_sz = m_cfg.effective_page_bytes();
+    uint64_t b0 = addr / blk_sz;
+    uint64_t b1 = (addr + bytes + blk_sz - 1) / blk_sz;
+    uint64_t cap = std::max<uint64_t>(1ull, m_cfg.staging_buffer_frames);
+    uint64_t max_lead = m_cfg.staging_demand_paced
+                            ? std::min<uint64_t>(cap, std::max<uint64_t>(1ull, m_cfg.sshr_max_inflight_pages))
+                            : ~0ull;
+
+    for (uint64_t blk = b0; blk < b1; ++blk) {
+      if (m_staging_map.find(blk) != m_staging_map.end()) continue;
+
+      // In SlipStream demand-paced mode, SSHR first-demand release prevents lookahead
+      // from exceeding buffer/SSHR capacity and overrunning unconsumed pages.
+      if (m_cfg.staging_demand_paced && m_staging_unconsumed_cnt >= max_lead) {
+        // SSHR full: cannot issue further ahead until demand consumes older staged pages
+        return;
+      }
+
+      if (m_staging_map.size() >= cap) {
+        evict_one_staging_slot(/*prefer_consumed=*/m_cfg.staging_demand_paced);
+      }
+
+      m_prefetch_issued++;
+      m_staging_fifo.push_front(blk);
+      StagingEntry se;
+      se.ready_ns = std::numeric_limits<double>::infinity();
+      se.consumed = false;
+      se.fifo_it = m_staging_fifo.begin();
+      m_staging_map[blk] = se;
+      m_staging_unconsumed_cnt++;
+
+      uint64_t page_addr = blk * blk_sz;
+      Request r;
+      r.addr = page_addr;
+      r.bytes = std::min<uint32_t>(blk_sz, m_cfg.hbf.page_bytes);
+      r.op = OpType::READ;
+      r.arrival_ns = issue_ns;
+      m_hbf.submit(r, [this, blk, page_addr, blk_sz](const Completion &c) {
+        double ready = c.complete_ns + m_cfg.base_die_sram_lat_ns;
+        auto sit = m_staging_map.find(blk);
+        if (sit != m_staging_map.end()) {
+          sit->second.ready_ns = ready;
+        }
+        auto wit = m_staging_waiters.find(blk);
+        if (wit != m_staging_waiters.end()) {
+          auto waiters = std::move(wit->second);
+          m_staging_waiters.erase(wit);
+          for (auto &w : waiters) {
+            double done = std::max(w.req.arrival_ns, ready) + m_cfg.base_die_sram_lat_ns;
+            if (m_cfg.topology == PackagingTopology::CASCADED) {
+              done = m_hbm.reserve_cascade_relay(page_addr, w.req.bytes, false, done);
+            }
+            complete_demand(w.req, w.cb, true, false, true, false, done);
+          }
+        }
+      });
+    }
+  }
+
+  void handle_base_die_staging(const HeteroRequest &req, HeteroCallback cb) {
+    if (!req_mapped_to_hbf(req)) {
+      m_hbm_hits++;
+      double done = m_hbm.access(req.addr, req.bytes, req.op == OpType::WRITE, req.arrival_ns);
+      complete_demand(req, cb, true, false, false, false, done);
+      return;
+    }
+    if (req.op == OpType::WRITE) {
+      m_hbf_misses++;
+      Request wr{0, req.addr, req.bytes, OpType::WRITE, req.arrival_ns, req.user_tag};
+      m_hbf.submit(wr, [this, req, cb](const Completion &c) {
+        complete_demand(req, cb, false, false, false, false, c.complete_ns);
+      });
+      return;
+    }
+
+    uint32_t blk_sz = m_cfg.effective_page_bytes();
+    uint64_t blk = req.addr / blk_sz;
+    auto sit = m_staging_map.find(blk);
+    if (sit != m_staging_map.end()) {
+      bool first_consume = !sit->second.consumed;
+      if (first_consume) {
+        sit->second.consumed = true;
+        if (m_staging_unconsumed_cnt > 0) m_staging_unconsumed_cnt--;
+      }
+      double ready = sit->second.ready_ns;
+      if (ready <= req.arrival_ns) {
+        m_hbm_hits++;
+        m_prefetch_hits++;
+        m_staging_hits++;
+        double done = req.arrival_ns + m_cfg.base_die_sram_lat_ns;
+        if (m_cfg.topology == PackagingTopology::CASCADED) {
+          done = m_hbm.reserve_cascade_relay(req.addr, req.bytes, false, done);
+        }
+        complete_demand(req, cb, true, true, false, false, done);
+        return;
+      }
+      m_hbm_hits++;
+      m_prefetch_inflight_hits++;
+      m_staging_hits++;
+      m_staging_waiters[blk].push_back(PendingWaiter{req, std::move(cb)});
+      return;
+    }
+
+    // Staging buffer miss (either unprefetched or prematurely evicted by unpaced stream!)
+    m_hbf_misses++;
+    if (m_evicted_unconsumed_set.erase(blk) > 0) {
+      m_staging_refetches++;
+    }
+    Request hr{0, blk * blk_sz, std::min<uint32_t>(blk_sz, m_cfg.hbf.page_bytes),
+               OpType::READ, req.arrival_ns, req.user_tag};
+    m_hbf.submit(hr, [this, req, cb](const Completion &c) {
+      double done = c.complete_ns + m_cfg.base_die_sram_lat_ns;
+      if (m_cfg.topology == PackagingTopology::CASCADED) {
+        done = m_hbm.reserve_cascade_relay(req.addr, req.bytes, false, done);
+      }
+      complete_demand(req, cb, false, false, false, false, done);
+    });
+  }
+
   HeteroConfig m_cfg;
   HbmSubSystem m_hbm;
   HbfDevice m_hbf;
@@ -817,6 +1013,10 @@ class HeteroMemMgr {
   uint64_t m_minor_page_faults = 0;
   uint64_t m_tlb_shootdowns = 0;
   double m_total_fault_overhead_ns = 0.0;
+  uint64_t m_staging_hits = 0;
+  uint64_t m_staging_premature_evictions = 0;
+  uint64_t m_staging_refetches = 0;
+  uint64_t m_staging_unconsumed_cnt = 0;
 
   double m_first_arrival_ns = 1e30;
   double m_last_complete_ns = 0.0;
@@ -833,6 +1033,12 @@ class HeteroMemMgr {
   std::list<uint64_t> m_prefetch_lru;
   std::unordered_map<uint64_t, std::list<uint64_t>::iterator> m_prefetch_lru_pos;
   std::unordered_map<uint64_t, std::vector<PendingWaiter>> m_prefetch_waiters;
+
+  // Base-die SRAM staging buffer state
+  std::unordered_map<uint64_t, StagingEntry> m_staging_map;
+  std::list<uint64_t> m_staging_fifo;
+  std::unordered_map<uint64_t, std::vector<PendingWaiter>> m_staging_waiters;
+  std::unordered_map<uint64_t, bool> m_evicted_unconsumed_set;
 };
 
 }  // namespace libhbf

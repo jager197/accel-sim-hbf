@@ -34,3 +34,4 @@ binary="$ROOT/gpu-simulator/bin/${ACCELSIM_CONFIG:-release}/accel-sim.out"
   exit 1
 }
 echo "build: $binary"
+"$ROOT/scripts/build_fast.sh"

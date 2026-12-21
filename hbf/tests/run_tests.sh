@@ -76,6 +76,10 @@ COMMON_FLAGS=(
   "$ROOT/hbf/tests/test_v07_hetero.cc" \
   -o "$BUILD_DIR/test_v07_hetero"
 
+"$CXX" -std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter -I"$ROOT/hbf" "${SANITIZER_FLAGS[@]}" \
+  "$ROOT/hbf/tests/test_v08_fast_sim.cc" \
+  -o "$BUILD_DIR/test_v08_fast_sim"
+
 "$BUILD_DIR/test_p0_core"
 "$BUILD_DIR/test_write_coverage"
 "$BUILD_DIR/test_multistack_mapping"
@@ -84,4 +88,5 @@ COMMON_FLAGS=(
 "$BUILD_DIR/test_raw_ordering"
 "$BUILD_DIR/test_v07_libhbf"
 "$BUILD_DIR/test_v07_hetero"
+"$BUILD_DIR/test_v08_fast_sim"
 echo "hbf core tests: passed (sanitize=$SANITIZE)"

@@ -253,6 +253,20 @@ class HbfDevice {
   // Step-tick adapter helper for cycle-accurate frontends (e.g., Accel-Sim).
   void step_tick(double dt_ns) { run_until(m_now_ns + dt_ns); }
 
+  // Process exactly one earliest discrete event without draining future background
+  // prefetches; returns false only when no events or open write buffers remain.
+  bool step_one_event() {
+    if (m_eq.empty()) {
+      flush_all_write_buffers();
+      if (m_eq.empty()) return false;
+    }
+    Event ev = m_eq.top();
+    m_eq.pop();
+    advance_clock(ev.time_ns);
+    dispatch_event(ev);
+    return true;
+  }
+
   // Explicit flush of all open write-aggregation buffers at current time.
   void flush_all_write_buffers() {
     for (uint32_t c = 0; c < m_channels.size(); ++c) {

@@ -41,6 +41,7 @@ experiments/logs/
 
 # Reproducible artifact outputs (inputs and runners remain tracked)
 /artifact_runs/
+/build/
 __pycache__/
 *.py[cod]
 
@@ -59,6 +60,7 @@ __pycache__/
 # Public numerical reference data (global CSV ignore is intentional elsewhere)
 !/artifact/reference/*.csv
 !/artifact/inputs/**/*.csv
+!/util/fast_sim/sample_traces/*.csv
 /.github/workflows/weekly.yml
 /artifact/figures/*.pdf
 /artifact/figures/*.png

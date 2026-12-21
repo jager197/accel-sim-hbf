@@ -62,6 +62,29 @@ make trace-smoke RUN_TAG=trace-001
 [HBF 配置文件](hbf/gpgpusim_hbf.config) 说明了拓扑、介质时序、缓存、映射和调度选项。
 更多负载与分析命令见[实验指南](experiments/README.md)，主要入口可通过 `make help` 查看。
 
+## 快速大模型服务与轨迹回放（`hbf-fast-sim`）
+
+如果只需要快速对比 HBM–HBF 异构范式、权重/KV 数据布局、预取与暂存策略，
+或直接回放访存轨迹，无需依赖 `nvcc` 编译完整 GPGPU-Sim，直接构建独立快仿前端即可：
+
+```bash
+make build-fast
+./build/hbf-fast-sim --list-models
+python3 util/fast_sim/run_demo_sweeps.py --suite all
+```
+
+也可以从随附的 `.traceg` / `.traceg.xz` 指令轨迹提取全局访存请求并秒级回放：
+
+```bash
+python3 util/fast_sim/extract_traceg_mem.py \
+  --input artifact/inputs/lud/kernel-8.traceg \
+  --output /tmp/lud_mem.csv
+./build/hbf-fast-sim trace-replay --trace /tmp/lud_mem.csv --layout page_stripe
+```
+
+完整的参数说明、自定义请求/路由/访存 CSV 格式以及二次开发入口见
+[快速仿真器使用说明](util/fast_sim/README_CN.md)。
+
 ## 目录结构
 
 | 目录 | 内容 |
@@ -70,6 +93,7 @@ make trace-smoke RUN_TAG=trace-001
 | `gpu-simulator/` | Accel-Sim 前端与 GPGPU-Sim 集成 |
 | `experiments/` | 示例负载和实验运行脚本 |
 | `artifact/` | 构建输入、示例 trace、参考数据和指南 |
+| `util/fast_sim/` | 独立大模型服务快仿与轨迹提取/回放工具集 |
 | `util/traces/` | Trace 验证与地址重映射 |
 | `scripts/` | 安装、构建和验证脚本 |
 
