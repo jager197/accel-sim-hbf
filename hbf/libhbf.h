@@ -374,6 +374,8 @@ class HbfDevice {
     uint32_t soft_steps = 0;
     // Coalesced sub-page write requests in a single 4 KiB DLU program
     std::vector<std::shared_ptr<Txn>> coalesced_writes;
+    // Coalesced in-flight read requests sharing the same 4 KiB page sensing (MSHR / Latch SENSING hit)
+    std::vector<std::shared_ptr<Txn>> coalesced_reads;
   };
 
   struct WriteAggEntry {
@@ -403,6 +405,7 @@ class HbfDevice {
 
     std::queue<std::shared_ptr<Txn>> read_q;
     std::queue<std::shared_ptr<Txn>> write_q;
+    std::unordered_map<uint64_t, std::shared_ptr<Txn>> inflight_read_pages;
     bool in_waiting_list = false;
     bool suspend_timer_armed = false;
 
@@ -723,7 +726,7 @@ class HbfDevice {
     txn->stages.tx_done_ns = reserve_tx(ch, m_now_ns, 0, 8);
     PlaneState &pl = ch.planes[txn->local_plane];
 
-    // Fast path: hit in Plane's Dual Page Latch (VALID) -> 181 ns bypass!
+    // Fast path 1: hit in Plane's Dual Page Latch (VALID) -> 181 ns bypass!
     if (m_cfg.enable_dual_latch && pl.latch_contains(txn->global_page) && pl.state == PlaneState::IDLE) {
       txn->latch_hit = true;
       m_latch_hits++;
@@ -736,6 +739,19 @@ class HbfDevice {
       txn->stages.complete_ns = done;
       push_event(done, EventKind::COMPLETION, txn->req.req_id, txn->channel_id, txn->local_plane);
       return;
+    }
+
+    // Fast path 2: in-flight page read coalescing (MSHR / Latch SENSING hit for demand reads)
+    constexpr uint64_t kSpeculativeStagingTag = 0x57A6E00000000001ull;
+    if (m_cfg.enable_dual_latch && txn->req.user_tag != kSpeculativeStagingTag) {
+      auto pit = pl.inflight_read_pages.find(txn->global_page);
+      if (pit != pl.inflight_read_pages.end()) {
+        txn->latch_hit = true;
+        m_latch_hits++;
+        pit->second->coalesced_reads.push_back(txn);
+        return;
+      }
+      pl.inflight_read_pages[txn->global_page] = txn;
     }
 
     ch.outstanding_reads++;
@@ -883,6 +899,10 @@ class HbfDevice {
     if (m_active_planes > 0) m_active_planes--;
 
     if (was_read) {
+      auto pit = pl.inflight_read_pages.find(txn->global_page);
+      if (pit != pl.inflight_read_pages.end() && pit->second == txn) {
+        pl.inflight_read_pages.erase(pit);
+      }
       if (m_cfg.enable_dual_latch) pl.latch_install(txn->global_page);
       uint32_t tsv_bytes = m_ecc.enabled()
                                ? (m_cfg.page_bytes + m_cfg.ecc.oob_bytes_per_page)
@@ -898,6 +918,15 @@ class HbfDevice {
       txn->stages.complete_ns = rx_done;
       if (ch.outstanding_reads > 0) ch.outstanding_reads--;
       push_event(rx_done, EventKind::COMPLETION, txn->req.req_id, ch_id, local_plane);
+      for (auto &sub : txn->coalesced_reads) {
+        sub->stages.plane_start_ns = txn->stages.plane_start_ns;
+        sub->stages.sense_or_prog_done_ns = txn->stages.sense_or_prog_done_ns;
+        sub->stages.tsv_done_ns = tsv_done;
+        sub->stages.ecc_done_ns = ecc_done;
+        double sub_rx = reserve_rx(ch, ecc_done, sub->req.bytes, 5);
+        sub->stages.complete_ns = sub_rx;
+        push_event(sub_rx, EventKind::COMPLETION, sub->req.req_id, ch_id, local_plane);
+      }
     } else {
       // Non-posted WRITE completion
       pl.latch_invalidate(txn->global_page);

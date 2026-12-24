@@ -61,6 +61,7 @@ __pycache__/
 !/artifact/reference/*.csv
 !/artifact/inputs/**/*.csv
 !/util/fast_sim/sample_traces/*.csv
+!/util/fast_sim/profiles/*.csv
 /.github/workflows/weekly.yml
 /artifact/figures/*.pdf
 /artifact/figures/*.png

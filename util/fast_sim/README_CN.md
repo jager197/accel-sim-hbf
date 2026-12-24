@@ -158,7 +158,28 @@ python3 util/fast_sim/extract_traceg_mem.py \
 
 ---
 
-## 5. 二次开发：去哪里改自己的新布局或新预取算法？
+## 5. 真机 GPU 稀疏锚点校准与跨保真度验证
+
+除了内置默认参数，还支持加载真机 GPU 稀疏锚点校准文件（`--op-profile`），将全 HBM 基线的 TTFT / TPOT 误差压到 4%–7% 以内：
+
+```bash
+# 直接使用随附的 RTX 4090 Qwen3-8B 校准参数文件
+./build/hbf-fast-sim llm-serve --model qwen3-8b --gpu rtx4090 \
+  --op-profile util/fast_sim/profiles/rtx4090_qwen3_8b.csv \
+  --dense-in-hbf 0 --kv-in-hbf 0 --num-reqs 4 --prompt-len 1024 --output-len 13
+
+# 如需在新显卡或新模型上重新采集锚点并做留出法验证：
+python3 util/fast_sim/calibrate_gpu.py \
+  --model-path <本地HF模型目录> --model-name qwen3-8b --gpu-preset rtx4090 \
+  --profile-out util/fast_sim/profiles/my_gpu.csv --results-csv /tmp/cal_eval.csv
+
+# 跨保真度交叉验证（对比周期级 accel-sim.out 与 hbf-fast-sim）：
+python3 util/fast_sim/validate_cross_fidelity.py --out-csv /tmp/cross_fidelity.csv
+```
+
+---
+
+## 6. 二次开发：去哪里改自己的新布局或新预取算法？
 
 代码全部是清晰的纯头文件模块化结构，改完后执行 `make build-fast`（约 2~3 秒）即可生效：
 - **新增物理地址映射 / 数据摆放策略**：直接看 `hbf/hbf_layout.h` 里的 `LayoutMapper`（不到 300 行）。

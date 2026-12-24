@@ -1,0 +1,8 @@
+# Calibrated operator profile for qwen3-8b on NVIDIA GeForce RTX 4090
+key,value
+layer_overhead_us,314.481846
+gemm_compute_eff,0.281183
+attn_compute_eff,0.280600
+hbm_weight_bw_eff,0.738164
+hbm_kv_bw_eff,0.173251
+step_fixed_overhead_us,0.000000

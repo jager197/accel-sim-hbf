@@ -910,6 +910,7 @@ class HeteroMemMgr {
       r.bytes = std::min<uint32_t>(blk_sz, m_cfg.hbf.page_bytes);
       r.op = OpType::READ;
       r.arrival_ns = issue_ns;
+      r.user_tag = 0x57A6E00000000001ull;  // Speculative staging prefetch (handled via m_staging_waiters)
       m_hbf.submit(r, [this, blk, page_addr, blk_sz](const Completion &c) {
         double ready = c.complete_ns + m_cfg.base_die_sram_lat_ns;
         auto sit = m_staging_map.find(blk);

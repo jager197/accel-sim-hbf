@@ -31,7 +31,7 @@ static void print_usage(const char *prog) {
       "  %s --list-models\n\n"
       "Core [llm-serve] Options:\n"
       "  --model <name>            Built-in model (default: qwen3-235b-a22b)\n"
-      "                            Dense: qwen3-1.7b, llama3-8b, qwen2.5-32b, llama3-70b, llama3.1-405b\n"
+      "                            Dense: qwen3-1.7b, qwen3-8b, llama3-8b, qwen2.5-32b, llama3-70b, llama3.1-405b\n"
       "                            MoE  : qwen3-30b-a3b, minimax-m2.5-230b, qwen3-235b-a22b,\n"
       "                                   qwen3.5-397b, deepseek-v3-671b\n"
       "  --gpu <preset>            GPU preset: v100, rtx4090, a100, h100, h200 (default), b200\n"
@@ -65,6 +65,7 @@ static void print_usage(const char *prog) {
       "Workload, Trace & Reliability Options:\n"
       "  --request-trace <csv>     Load serving requests CSV (req_id,arrival_ms,prompt,output[,prefix])\n"
       "  --router-trace <csv>      Load MoE router trace CSV (step,layer,e0;e1;...)\n"
+      "  --op-profile <csv>        Load sparse-anchor calibrated GPU operator profile CSV\n"
       "  --num-reqs <N>            Synthetic request count when no --request-trace (default: 8)\n"
       "  --arrival-rps <rate>      Poisson arrival rate req/s, 0 = burst at t=0 (default: 8.0)\n"
       "  --prompt-len <toks>       Prompt length per synthetic request (default: 1024)\n"
@@ -94,9 +95,9 @@ static void print_usage(const char *prog) {
 
 static void print_catalog() {
   const char *models[] = {
-      "qwen3-1.7b",       "llama3-8b",        "qwen2.5-32b",      "llama3-70b",
-      "llama3.1-405b",    "qwen3-30b-a3b",    "minimax-m2.5-230b","qwen3-235b-a22b",
-      "qwen3.5-397b",     "deepseek-v3-671b"};
+      "qwen3-1.7b",       "qwen3-8b",         "llama3-8b",        "qwen2.5-32b",
+      "llama3-70b",       "llama3.1-405b",    "qwen3-30b-a3b",    "minimax-m2.5-230b",
+      "qwen3-235b-a22b",  "qwen3.5-397b",     "deepseek-v3-671b"};
   printf("Built-in LLM Models:\n");
   printf("  %-20s %-6s %-6s %-10s %-12s %-10s\n",
          "Name", "Type", "Layers", "Weights", "SingleExp", "KV/tok/lyr");
@@ -363,6 +364,8 @@ int main(int argc, char **argv) {
       scfg.request_trace_csv = need_arg(i++);
     } else if (a == "--router-trace") {
       scfg.router_trace_csv = need_arg(i++);
+    } else if (a == "--op-profile") {
+      scfg.op_profile_csv = need_arg(i++);
     } else if (a == "--num-reqs") {
       scfg.num_requests = (uint32_t)std::stoul(need_arg(i++));
     } else if (a == "--arrival-rps") {

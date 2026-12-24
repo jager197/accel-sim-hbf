@@ -104,6 +104,8 @@ inline bool lookup_builtin_model(const std::string &raw_name, ModelSpec *out) {
   ModelSpec m;
   if (k == "qwen3-1.7b" || k == "qwen3-1p7b") {
     m = {"qwen3-1.7b", false, 28, 2048, 6144, 0, 0, 0, 0, 16, 8, 128, 2.0, 2.0, 1};
+  } else if (k == "qwen3-8b" || k == "qwen-8b") {
+    m = {"qwen3-8b", false, 36, 4096, 12288, 0, 0, 0, 0, 32, 8, 128, 2.0, 2.0, 1};
   } else if (k == "llama3-8b" || k == "llama-3-8b" || k == "llama-8b") {
     m = {"llama3-8b", false, 32, 4096, 14336, 0, 0, 0, 0, 32, 8, 128, 2.0, 2.0, 1};
   } else if (k == "qwen2.5-32b" || k == "qwen-32b") {
@@ -227,11 +229,23 @@ struct ServingRequestResult {
   uint32_t output_tokens = 0;
 };
 
+struct CalibrationProfile {
+  bool enabled = false;
+  double layer_overhead_us = 0.0;        // Fixed per-layer launch/norm/RoPE overhead (us)
+  double gemm_compute_eff = 0.65;        // Effective Tensor-Core efficiency on QKV/O/FFN GEMMs
+  double attn_compute_eff = 0.45;        // Effective Tensor-Core efficiency on causal Attention FLOPs
+  double hbm_weight_bw_eff = 0.80;       // Effective HBM/GDDR BW efficiency streaming weights
+  double hbm_kv_bw_eff = 0.55;           // Effective HBM/GDDR BW efficiency streaming KV cache
+  double step_fixed_overhead_us = 0.0;   // Per-step LM-head + sampler + scheduler overhead (us)
+};
+
 struct ServingSimConfig {
   ModelSpec model;
   GpuPreset gpu;
   HeteroConfig hetero;
   LayoutConfig layout;
+  CalibrationProfile cal;
+  std::string op_profile_csv;               // Optional sparse-anchor calibrated operator CSV
 
   uint32_t num_hbf_stacks = 2;              // Scales HBF channels = num_hbf_stacks * 16 (SG2/3) or * 8 (SG1)
   PrefetchStrategy prefetch = PrefetchStrategy::NONE;
@@ -404,6 +418,36 @@ inline bool load_router_trace_csv(const std::string &path,
   return true;
 }
 
+inline bool load_calibration_profile_csv(const std::string &path,
+                                         CalibrationProfile *out,
+                                         std::string *err) {
+  std::ifstream f(path);
+  if (!f.is_open()) {
+    if (err) *err = "cannot open operator calibration profile CSV: " + path;
+    return false;
+  }
+  CalibrationProfile p = *out;
+  p.enabled = true;
+  std::string line;
+  while (std::getline(f, line)) {
+    std::string t = trim_ws(line);
+    if (t.empty() || t[0] == '#') continue;
+    auto cols = split_char(t, ',');
+    if (cols.size() < 2) continue;
+    std::string k = to_lower_str(cols[0]);
+    if (k == "key" || k == "param" || k == "parameter") continue;
+    double v = std::stod(cols[1]);
+    if (k == "layer_overhead_us") p.layer_overhead_us = std::max(0.0, v);
+    else if (k == "gemm_compute_eff") p.gemm_compute_eff = std::max(0.01, std::min(1.5, v));
+    else if (k == "attn_compute_eff") p.attn_compute_eff = std::max(0.01, std::min(1.5, v));
+    else if (k == "hbm_weight_bw_eff") p.hbm_weight_bw_eff = std::max(0.01, std::min(1.5, v));
+    else if (k == "hbm_kv_bw_eff") p.hbm_kv_bw_eff = std::max(0.01, std::min(1.5, v));
+    else if (k == "step_fixed_overhead_us") p.step_fixed_overhead_us = std::max(0.0, v);
+  }
+  *out = p;
+  return true;
+}
+
 // ============================================================================
 // 5. LlmServingEngine: Closed-Loop Continuous Batching + HeteroMemMgr Driver
 // ============================================================================
@@ -446,6 +490,11 @@ class LlmServingEngine {
     RouterTraceMap router_trace;
     if (!m_cfg.router_trace_csv.empty()) {
       if (!load_router_trace_csv(m_cfg.router_trace_csv, &router_trace, err)) return sum;
+    }
+
+    CalibrationProfile cal = m_cfg.cal;
+    if (!m_cfg.op_profile_csv.empty()) {
+      if (!load_calibration_profile_csv(m_cfg.op_profile_csv, &cal, err)) return sum;
     }
 
     // 2. Configure multi-stack HBF & HBM HeteroConfig consistently with strategies
@@ -650,9 +699,12 @@ class LlmServingEngine {
 
       uint32_t total_step_tokens = 0;
       uint64_t total_attn_ctx_tokens = 0;
+      uint64_t total_causal_attn_pairs = 0;  // Sum over items of new_tokens * (2*ctx_before + new_tokens)
       for (const auto &it : batch) {
         total_step_tokens += it.new_tokens;
         total_attn_ctx_tokens += (uint64_t)it.ctx_len_before + it.new_tokens;
+        total_causal_attn_pairs += (uint64_t)it.new_tokens *
+                                   (2ull * (uint64_t)it.ctx_len_before + (uint64_t)it.new_tokens);
       }
 
       // Pre-sample experts for all simulated layers in this step so layer `l` can prefetch `l + lookahead`
@@ -683,13 +735,13 @@ class LlmServingEngine {
                                 ? m_cfg.gpu.fp8_tflops
                                 : m_cfg.gpu.bf16_tflops;
         double ops_per_ns = std::max(1.0, eff_tflops * 1e3 * m_cfg.gpu.compute_utilization);
-        // Attention QKV/O + score/context GEMMs FLOPs
+        // Attention QKV/O + exact causal score/context FLOPs (O(S^2) in prefill, O(L) in decode)
         uint64_t qkvo_flops = 2ull * total_step_tokens *
                               ((uint64_t)m_cfg.model.hidden_dim *
                                (2ull * m_cfg.model.num_q_heads + 2ull * m_cfg.model.num_kv_heads) *
                                m_cfg.model.head_dim) /
                               std::max(1u, m_cfg.model.tp_degree);
-        uint64_t attn_flops = 4ull * total_attn_ctx_tokens * m_cfg.model.num_q_heads *
+        uint64_t attn_flops = 2ull * total_causal_attn_pairs * m_cfg.model.num_q_heads *
                               m_cfg.model.head_dim / std::max(1u, m_cfg.model.tp_degree);
         uint64_t ffn_flops = 0;
         if (!m_cfg.model.is_moe) {
@@ -703,6 +755,31 @@ class LlmServingEngine {
         double layer_compute_ns =
             (m_cfg.gpu.kernel_launch_ns * 2.0 + (double)(qkvo_flops + attn_flops + ffn_flops) / ops_per_ns) *
             m_cfg.compute_calibration_scale;
+        double cal_fixed_ns = 0.0;
+        double cal_active_gpu_ns = 0.0;
+        if (cal.enabled) {
+          double total_hbm_bw_bpns = std::max(1.0, (double)hcfg.hbm.num_stacks * hcfg.hbm.bw_gbps_per_stack);
+          double gemm_ops_ns = std::max(1.0, eff_tflops * 1e3 * cal.gemm_compute_eff);
+          double attn_ops_ns = std::max(1.0, eff_tflops * 1e3 * cal.attn_compute_eff);
+          double gemm_comp_ns = (double)(qkvo_flops + ffn_flops) / gemm_ops_ns;
+          double attn_comp_ns = (double)attn_flops / attn_ops_ns;
+
+          bool weights_in_hbf = m_cfg.model.is_moe ? hcfg.place_experts_in_hbf : hcfg.place_dense_in_hbf;
+          uint64_t layer_w_bytes = m_cfg.model.dense_weight_bytes_per_layer() +
+                                   (m_cfg.model.is_moe
+                                        ? (uint64_t)step_experts[l].size() * m_cfg.model.single_expert_bytes()
+                                        : 0ull);
+          double hbm_w_ns = (!weights_in_hbf)
+                                ? ((double)layer_w_bytes / (total_hbm_bw_bpns * cal.hbm_weight_bw_eff))
+                                : 0.0;
+          uint64_t layer_kv_bytes = (total_attn_ctx_tokens + total_step_tokens) * (uint64_t)kv_bpt;
+          double hbm_kv_ns = (!hcfg.place_kv_in_hbf)
+                                 ? ((double)layer_kv_bytes / (total_hbm_bw_bpns * cal.hbm_kv_bw_eff))
+                                 : 0.0;
+          cal_fixed_ns = cal.layer_overhead_us * 1e3;
+          cal_active_gpu_ns = std::max(gemm_comp_ns, hbm_w_ns) + std::max(attn_comp_ns, hbm_kv_ns);
+          layer_compute_ns = (cal_fixed_ns + cal_active_gpu_ns) * m_cfg.compute_calibration_scale;
+        }
 
         // (A) Issue Lookahead / Staging Prefetches!
         if (m_cfg.prefetch == PrefetchStrategy::LAYER_LOOKAHEAD) {
@@ -913,8 +990,22 @@ class LlmServingEngine {
         }
         double scaled_mem_ns = raw_mem_span_ns + extra_wave_ns;
 
-        double layer_wall_ns = std::max(layer_compute_ns, scaled_mem_ns);
-        double exposed_stall_ns = std::max(0.0, scaled_mem_ns - layer_compute_ns);
+        double layer_wall_ns = 0.0;
+        double exposed_stall_ns = 0.0;
+        bool any_hbf_region = hcfg.place_dense_in_hbf ||
+                              (m_cfg.model.is_moe && hcfg.place_experts_in_hbf) ||
+                              hcfg.place_kv_in_hbf;
+        if (cal.enabled && !any_hbf_region) {
+          // Calibrated full-HBM GPU baseline (used for real-GPU ground-truth validation!)
+          layer_wall_ns = layer_compute_ns;
+          exposed_stall_ns = 0.0;
+        } else if (cal.enabled) {
+          layer_wall_ns = cal_fixed_ns + std::max(cal_active_gpu_ns, scaled_mem_ns);
+          exposed_stall_ns = std::max(0.0, scaled_mem_ns - cal_active_gpu_ns);
+        } else {
+          layer_wall_ns = std::max(layer_compute_ns, scaled_mem_ns);
+          exposed_stall_ns = std::max(0.0, scaled_mem_ns - layer_compute_ns);
+        }
 
         // Advance background HBF prefetches/swap-outs across the exact 1-layer window
         mgr.advance_to(layer_start_ns + layer_wall_ns);
@@ -925,10 +1016,11 @@ class LlmServingEngine {
         step_wall_unscaled_ns += layer_wall_ns;
       }
 
-      now_ns += step_wall_unscaled_ns * layer_scale;
+      double step_fixed_ns = cal.enabled ? (cal.step_fixed_overhead_us * 1e3) : 0.0;
+      now_ns += step_wall_unscaled_ns * layer_scale + step_fixed_ns;
       sim_clock_ns = std::max(sim_clock_ns, now_ns);
 
-      sum.total_compute_ms += step_compute_ns / 1e6;
+      sum.total_compute_ms += (step_compute_ns + step_fixed_ns) / 1e6;
       sum.total_exposed_mem_stall_ms += step_exposed_mem_ns / 1e6;
       step_idx++;
 
