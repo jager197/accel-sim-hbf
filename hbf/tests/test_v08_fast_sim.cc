@@ -182,9 +182,58 @@ static void test_csv_traces_and_memory_replay() {
   std::remove(mem_csv.c_str());
 }
 
+
+static void test_deepseek_v41_flash() {
+  ModelSpec m;
+  assert(lookup_builtin_model("deepseek-v4.1-flash", &m));
+  assert(m.is_moe && m.num_layers == 40 && m.num_experts == 384 && m.top_k_experts == 6);
+  assert(m.engram_num_layers == 2 && m.engram_table_gib > 180.0);
+  assert(m.total_weight_gib() > 450.0 && m.total_weight_gib() < 520.0);
+
+  ServingSimConfig base;
+  base.model = m;
+  assert(lookup_gpu_preset("h200", &base.gpu));
+  base.hetero.hbm.num_stacks = 4;
+  base.hetero.hbm.bw_gbps_per_stack = base.gpu.hbm_bw_gbps_per_stack;
+  base.num_hbf_stacks = 2;
+  base.hetero.place_dense_in_hbf = false;
+  base.hetero.place_experts_in_hbf = true;
+  base.hetero.place_engram_in_hbf = true;
+  base.hetero.place_kv_in_hbf = false;
+  base.num_requests = 4;
+  base.arrival_rate_rps = 0.0;
+  base.default_prompt_tokens = 1024;
+  base.default_output_tokens = 8;
+  base.sim_layer_cap = 0;  // exact 40 layers
+
+  // Flat beside 4:2
+  ServingSimConfig c_flat = base;
+  c_flat.hetero.paradigm = AccessParadigm::FLAT_PEER;
+  c_flat.layout.policy = DataLayoutPolicy::EXPERT_STRIPED;
+  c_flat.prefetch = PrefetchStrategy::NONE;
+  std::string err;
+  ServingSummary s_flat = LlmServingEngine(c_flat).run(&err);
+  assert(err.empty());
+  assert(s_flat.output_throughput_tok_s > 0.0);
+
+  // Async prefetch + 20% hot expert pinning should beat flat
+  ServingSimConfig c_pf = base;
+  c_pf.hetero.paradigm = AccessParadigm::ASYNC_PREFETCH;
+  c_pf.layout.policy = DataLayoutPolicy::EXPERT_STRIPED;
+  c_pf.layout.hot_expert_pin_ratio = 0.20;
+  c_pf.prefetch = PrefetchStrategy::LAYER_LOOKAHEAD;
+  ServingSummary s_pf = LlmServingEngine(c_pf).run(&err);
+  assert(err.empty());
+  assert(s_pf.output_throughput_tok_s > s_flat.output_throughput_tok_s);
+
+  printf("  [PASS] DeepSeek-V4.1-Flash (%.1f GiB): flat=%.1f tok/s, prefetch+pin=%.1f tok/s\n",
+         m.total_weight_gib(), s_flat.output_throughput_tok_s, s_pf.output_throughput_tok_s);
+}
+
 int main() {
   test_layouts_and_prefetch_on_moe_serving();
   test_csv_traces_and_memory_replay();
+  test_deepseek_v41_flash();
   printf("test_v08_fast_sim: ALL PASSED\n");
   return 0;
 }

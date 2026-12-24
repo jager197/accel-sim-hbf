@@ -55,6 +55,14 @@ struct ModelSpec {
   double weight_bytes_per_elem = 2.0;  // 2.0 = BF16/FP16, 1.0 = FP8, 0.5 = INT4
   double kv_bytes_per_elem = 2.0;      // 2.0 = BF16/FP16, 1.0 = FP8 KV
   uint32_t tp_degree = 1;              // Tensor-parallel shard factor
+  // Optional extensions for heterogeneous / conditional-memory models (e.g. DeepSeek-V4.1-Flash)
+  double expert_weight_bytes_per_elem = 0.0;       // >0 overrides weight_bytes_per_elem for routed MoE experts (MXFP4=0.55)
+  uint32_t prefill_layers = 0;                     // >0 overrides layer count for prefill-only CED encoder steps
+  uint32_t kv_bytes_per_token_total_override = 0;  // >0 overrides total global KV bytes/token across model (CSA2 FP4=890)
+  uint32_t attn_sparse_topk = 0;                   // >0 caps attended context length per token (CSA2 topk=512)
+  double engram_table_gib = 0.0;                   // Static conditional N-gram memory table footprint (GiB)
+  uint32_t engram_lookups_per_token = 0;           // Parallel N-gram hash lookups per token per Engram layer
+  uint32_t engram_num_layers = 0;                  // Number of Engram injection layers (e.g. 2: layers 1 & 14)
 
   uint64_t dense_weight_bytes_per_layer() const {
     uint32_t tp = std::max(1u, tp_degree);
@@ -78,19 +86,26 @@ struct ModelSpec {
     if (!is_moe) return 0;
     uint32_t tp = std::max(1u, tp_degree);
     uint64_t params = 3ull * hidden_dim * expert_ffn_dim;
-    return (uint64_t)std::ceil((double)params * weight_bytes_per_elem / (double)tp);
+    double bpe = (expert_weight_bytes_per_elem > 0.0) ? expert_weight_bytes_per_elem : weight_bytes_per_elem;
+    return (uint64_t)std::ceil((double)params * bpe / (double)tp);
   }
 
   uint32_t kv_bytes_per_token_per_layer() const {
     uint32_t tp = std::max(1u, tp_degree);
+    if (kv_bytes_per_token_total_override > 0 && num_layers > 0) {
+      double raw = (double)kv_bytes_per_token_total_override / (double)num_layers / (double)tp;
+      return std::max<uint32_t>(16u, (uint32_t)std::ceil(raw));
+    }
     double raw = 2.0 * (double)num_kv_heads * (double)head_dim * kv_bytes_per_elem / (double)tp;
     return std::max<uint32_t>(64u, (uint32_t)std::ceil(raw));
   }
 
   double total_weight_gib() const {
+    uint32_t tp = std::max(1u, tp_degree);
     double per_layer = (double)dense_weight_bytes_per_layer() +
                        (is_moe ? (double)num_experts * (double)single_expert_bytes() : 0.0);
-    return (per_layer * (double)num_layers) / (1024.0 * 1024.0 * 1024.0);
+    double backbone_gib = (per_layer * (double)num_layers) / (1024.0 * 1024.0 * 1024.0);
+    return backbone_gib + (engram_table_gib / (double)tp);
   }
 };
 
@@ -124,6 +139,11 @@ inline bool lookup_builtin_model(const std::string &raw_name, ModelSpec *out) {
     m = {"qwen3.5-397b", true, 80, 5120, 0, 160, 8, 0, 2048, 40, 4, 128, 2.0, 2.0, 1};
   } else if (k == "deepseek-v3" || k == "deepseek-v3-671b") {
     m = {"deepseek-v3-671b", true, 61, 7168, 0, 256, 8, 1, 2048, 128, 4, 128, 1.0, 1.0, 1};
+  } else if (k == "deepseek-v4.1-flash" || k == "deepseek-v4.1" || k == "ds-v4.1-flash") {
+    // DeepSeek-V4.1-Flash: 40-layer CED (20 enc + 20 dec) 552B MoE (384 routed, top-6, 1 shared,
+    // h=5120, ffn=2304, MXFP4 experts + FP8 dense) + 196B FP8 Engram tables (layers 1 & 14) + CSA2 FP4 KV (890 B/tok)
+    m = {"deepseek-v4.1-flash", true, 40, 5120, 0, 384, 6, 1, 2304, 32, 4, 128, 1.0, 0.5, 1,
+         0.55, 20, 890, 512, 189.0, 24, 2};
   } else {
     return false;
   }
@@ -700,12 +720,22 @@ class LlmServingEngine {
       uint32_t total_step_tokens = 0;
       uint64_t total_attn_ctx_tokens = 0;
       uint64_t total_causal_attn_pairs = 0;  // Sum over items of new_tokens * (2*ctx_before + new_tokens)
+      bool step_all_prefill = !batch.empty();
       for (const auto &it : batch) {
+        if (!it.is_prefill) step_all_prefill = false;
         total_step_tokens += it.new_tokens;
-        total_attn_ctx_tokens += (uint64_t)it.ctx_len_before + it.new_tokens;
+        uint32_t eff_ctx_before = it.ctx_len_before;
+        if (m_cfg.model.attn_sparse_topk > 0) {
+          // CSA2: sliding window + top-K sparse index bounds effective attended context
+          eff_ctx_before = std::min<uint32_t>(eff_ctx_before, m_cfg.model.attn_sparse_topk + 512u);
+        }
+        total_attn_ctx_tokens += (uint64_t)eff_ctx_before + it.new_tokens;
         total_causal_attn_pairs += (uint64_t)it.new_tokens *
-                                   (2ull * (uint64_t)it.ctx_len_before + (uint64_t)it.new_tokens);
+                                   (2ull * (uint64_t)eff_ctx_before + (uint64_t)it.new_tokens);
       }
+      double step_layer_scale = (step_all_prefill && m_cfg.model.prefill_layers > 0)
+                                    ? ((double)m_cfg.model.prefill_layers / (double)sim_layers)
+                                    : layer_scale;
 
       // Pre-sample experts for all simulated layers in this step so layer `l` can prefetch `l + lookahead`
       std::vector<std::vector<uint32_t>> step_experts(sim_layers);
@@ -845,6 +875,54 @@ class LlmServingEngine {
           }
         }
 
+        // (A2) Engram Conditional N-gram Memory (e.g. DeepSeek-V4.1-Flash layers 1 & 14)
+        // Token N-gram hashes are deterministic before the layer runs -> prefetchable ahead of time!
+        bool is_engram_layer = false;
+        if (m_cfg.model.engram_num_layers > 0 && m_cfg.model.engram_lookups_per_token > 0) {
+          uint32_t second_eng_l = std::min<uint32_t>(14u, sim_layers > 2 ? sim_layers - 1 : 0);
+          is_engram_layer = (l == 1u && sim_layers > 1) ||
+                            (m_cfg.model.engram_num_layers >= 2 && l == second_eng_l && second_eng_l != 1u);
+          // Prefetch Engram lookups 1 layer ahead when lookahead/staging prefetch is enabled
+          bool next_is_engram = ((l + 1u) == 1u && sim_layers > 1) ||
+                                (m_cfg.model.engram_num_layers >= 2 && (l + 1u) == second_eng_l && second_eng_l != 1u);
+          if (next_is_engram &&
+              (m_cfg.prefetch == PrefetchStrategy::LAYER_LOOKAHEAD ||
+               m_cfg.prefetch == PrefetchStrategy::PACED_STAGING)) {
+            uint32_t n_engram_reads = std::min<uint32_t>(
+                total_step_tokens * m_cfg.model.engram_lookups_per_token, 2048u);
+            for (uint32_t k = 0; k < n_engram_reads; ++k) {
+              uint64_t bkt = ((uint64_t)step_idx * 1315423911ull) ^ ((uint64_t)(l + 1u) * 2654435761ull) ^ (uint64_t)k;
+              uint64_t a = mapper.engram_lookup_page_addr(l + 1u, bkt);
+              mgr.issue_prefetch(a, pg_bytes, layer_start_ns + 400.0 + (double)k * 3.0);
+            }
+          }
+          if (is_engram_layer) {
+            uint32_t n_engram_reads = std::min<uint32_t>(
+                total_step_tokens * m_cfg.model.engram_lookups_per_token, 2048u);
+            for (uint32_t k = 0; k < n_engram_reads; ++k) {
+              uint64_t bkt = ((uint64_t)step_idx * 1315423911ull) ^ ((uint64_t)l * 2654435761ull) ^ (uint64_t)k;
+              uint64_t a = mapper.engram_lookup_page_addr(l, bkt);
+              if (hcfg.place_engram_in_hbf) {
+                uint32_t cid = (uint32_t)((a / pg_bytes) % total_hbf_ch);
+                ch_read_counts[cid]++;
+                layer_ch_reads[cid]++;
+              }
+              HeteroRequest er;
+              er.addr = a;
+              er.bytes = pg_bytes;
+              er.op = OpType::READ;
+              er.region = TensorRegion::ENGRAM_TABLE;
+              er.arrival_ns = layer_start_ns + 120.0 + (double)k * 3.0;
+              pending_layer_demand++;
+              mgr.submit(er, [&](const HeteroCompletion &c) {
+                if (c.complete_ns > max_mem_done_ns) max_mem_done_ns = c.complete_ns;
+                if (pending_layer_demand > 0) pending_layer_demand--;
+              });
+            }
+          }
+        }
+        (void)is_engram_layer;
+
         // (B) Submit Demand Dense Weight Reads
         for (uint32_t p = 0; p < dense_pages_sim; ++p) {
           uint64_t a = mapper.dense_weight_page_addr(l, p, dense_pages_sim);
@@ -874,8 +952,11 @@ class LlmServingEngine {
                                      ? (uint64_t)sq.spec.prefix_group_id
                                      : (1000ull + sq.spec.req_id);
           if (it.ctx_len_before > 0) {
-            logical_kv_read_bytes += (uint64_t)it.ctx_len_before * kv_bpt;
-            mapper.build_kv_read_requests(kv_owner_id, l, total_layers, it.ctx_len_before, kv_bpt, &kv_reads);
+            uint32_t eff_kv_ctx = (m_cfg.model.attn_sparse_topk > 0)
+                                      ? std::min<uint32_t>(it.ctx_len_before, m_cfg.model.attn_sparse_topk + 512u)
+                                      : it.ctx_len_before;
+            logical_kv_read_bytes += (uint64_t)eff_kv_ctx * kv_bpt;
+            mapper.build_kv_read_requests(kv_owner_id, l, total_layers, eff_kv_ctx, kv_bpt, &kv_reads);
             // Cap ultra-long KV reads cleanly if downsampled
             size_t cap_kv = (m_cfg.max_sim_pages_per_layer > 0)
                                 ? std::min<size_t>(kv_reads.size(), m_cfg.max_sim_pages_per_layer)
@@ -994,7 +1075,8 @@ class LlmServingEngine {
         double exposed_stall_ns = 0.0;
         bool any_hbf_region = hcfg.place_dense_in_hbf ||
                               (m_cfg.model.is_moe && hcfg.place_experts_in_hbf) ||
-                              hcfg.place_kv_in_hbf;
+                              hcfg.place_kv_in_hbf ||
+                              (m_cfg.model.engram_num_layers > 0 && hcfg.place_engram_in_hbf);
         if (cal.enabled && !any_hbf_region) {
           // Calibrated full-HBM GPU baseline (used for real-GPU ground-truth validation!)
           layer_wall_ns = layer_compute_ns;
@@ -1011,13 +1093,13 @@ class LlmServingEngine {
         mgr.advance_to(layer_start_ns + layer_wall_ns);
         sim_clock_ns = std::max(layer_start_ns + layer_wall_ns, mgr.hbf().now_ns());
 
-        step_compute_ns += layer_compute_ns * layer_scale;
-        step_exposed_mem_ns += exposed_stall_ns * layer_scale;
+        step_compute_ns += layer_compute_ns * step_layer_scale;
+        step_exposed_mem_ns += exposed_stall_ns * step_layer_scale;
         step_wall_unscaled_ns += layer_wall_ns;
       }
 
       double step_fixed_ns = cal.enabled ? (cal.step_fixed_overhead_us * 1e3) : 0.0;
-      now_ns += step_wall_unscaled_ns * layer_scale + step_fixed_ns;
+      now_ns += step_wall_unscaled_ns * step_layer_scale + step_fixed_ns;
       sim_clock_ns = std::max(sim_clock_ns, now_ns);
 
       sum.total_compute_ms += (step_compute_ns + step_fixed_ns) / 1e6;

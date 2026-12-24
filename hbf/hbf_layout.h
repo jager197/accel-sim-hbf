@@ -81,6 +81,7 @@ struct LayoutConfig {
 static constexpr uint64_t HBF_ADDR_DENSE_BASE  = 0x000000000000ull;  // 0 .. 256 GiB
 static constexpr uint64_t HBF_ADDR_EXPERT_BASE = 0x004000000000ull;  // 256 GiB .. 4 TiB
 static constexpr uint64_t HBF_ADDR_KV_BASE     = 0x040000000000ull;  // 4 TiB .. 16 TiB
+static constexpr uint64_t HBF_ADDR_ENGRAM_BASE = 0x100000000000ull;  // 16 TiB .. 32 TiB (N-gram Engram tables)
 
 class LayoutMapper {
  public:
@@ -113,6 +114,17 @@ class LayoutMapper {
   }
 
   // Map a 4 KiB page of dense weights for (layer_id, page_in_layer, pages_per_layer).
+  // Map a deterministic N-gram Engram hash bucket to a 4 KiB page across HBF channels.
+  uint64_t engram_lookup_page_addr(uint32_t layer_id, uint64_t hash_bucket_id) const {
+    uint32_t nch = std::max(1u, m_cfg.num_channels);
+    uint64_t mix = (hash_bucket_id * 11400714819323198485ull) ^ ((uint64_t)layer_id * 0x9e3779b97f4a7c15ull);
+    uint32_t ch = (m_cfg.policy == DataLayoutPolicy::CHANNEL_PARTITION)
+                      ? (uint32_t)(layer_id % nch)
+                      : (uint32_t)(mix % nch);
+    uint64_t local_pg = (mix / nch) % std::max<uint64_t>(1ull, m_cfg.pages_per_channel / 4ull);
+    return compose_channel_page_addr(HBF_ADDR_ENGRAM_BASE, ch, local_pg, 0);
+  }
+
   uint64_t dense_weight_page_addr(uint32_t layer_id,
                                   uint32_t page_in_layer,
                                   uint32_t pages_per_layer) const {

@@ -33,7 +33,7 @@ static void print_usage(const char *prog) {
       "  --model <name>            Built-in model (default: qwen3-235b-a22b)\n"
       "                            Dense: qwen3-1.7b, qwen3-8b, llama3-8b, qwen2.5-32b, llama3-70b, llama3.1-405b\n"
       "                            MoE  : qwen3-30b-a3b, minimax-m2.5-230b, qwen3-235b-a22b,\n"
-      "                                   qwen3.5-397b, deepseek-v3-671b\n"
+      "                                   qwen3.5-397b, deepseek-v3-671b, deepseek-v4.1-flash\n"
       "  --gpu <preset>            GPU preset: v100, rtx4090, a100, h100, h200 (default), b200\n"
       "  --tp <N>                  Tensor-parallel degree per node (default: 1)\n"
       "  --weight-bytes <B>        Bytes per weight param: 2.0 (BF16), 1.0 (FP8), 0.5 (INT4)\n"
@@ -46,7 +46,8 @@ static void print_usage(const char *prog) {
       "  --tprog-us <us>           NAND page program latency tPROG in us (default: 200.0)\n"
       "  --dense-in-hbf <0|1>      Place dense weights in HBF (default: 0 for MoE, 1 for Dense)\n"
       "  --experts-in-hbf <0|1>    Place MoE experts in HBF (default: 1)\n"
-      "  --kv-in-hbf <0|1>         Place KV cache in HBF (default: 0)\n\n"
+      "  --kv-in-hbf <0|1>         Place KV cache in HBF (default: 0)\n"
+      "  --engram-in-hbf <0|1>     Place Engram N-gram table in HBF (default: 1)\n\n"
       "Data Layout & Prefetch Options:\n"
       "  --layout <policy>         page_stripe (default) | channel_partition | expert_striped |\n"
       "                            expert_channel_bound | kv_layer_major | kv_token_interleaved\n"
@@ -97,7 +98,7 @@ static void print_catalog() {
   const char *models[] = {
       "qwen3-1.7b",       "qwen3-8b",         "llama3-8b",        "qwen2.5-32b",
       "llama3-70b",       "llama3.1-405b",    "qwen3-30b-a3b",    "minimax-m2.5-230b",
-      "qwen3-235b-a22b",  "qwen3.5-397b",     "deepseek-v3-671b"};
+      "qwen3-235b-a22b",  "qwen3.5-397b",     "deepseek-v3-671b", "deepseek-v4.1-flash"};
   printf("Built-in LLM Models:\n");
   printf("  %-20s %-6s %-6s %-10s %-12s %-10s\n",
          "Name", "Type", "Layers", "Weights", "SingleExp", "KV/tok/lyr");
@@ -328,6 +329,8 @@ int main(int argc, char **argv) {
     } else if (a == "--kv-in-hbf") {
       user_set_kv_in_hbf = true;
       scfg.hetero.place_kv_in_hbf = (std::stoi(need_arg(i++)) != 0);
+    } else if (a == "--engram-in-hbf") {
+      scfg.hetero.place_engram_in_hbf = (std::stoi(need_arg(i++)) != 0);
     } else if (a == "--layout") {
       std::string v = need_arg(i++);
       if (!parse_layout_policy(v, &scfg.layout.policy)) {
@@ -424,7 +427,10 @@ int main(int argc, char **argv) {
 
   // Finalize model & GPU overrides
   if (tp_override > 0) scfg.model.tp_degree = tp_override;
-  if (weight_bytes_override > 0.0) scfg.model.weight_bytes_per_elem = weight_bytes_override;
+  if (weight_bytes_override > 0.0) {
+    scfg.model.weight_bytes_per_elem = weight_bytes_override;
+    scfg.model.expert_weight_bytes_per_elem = 0.0;
+  }
   scfg.hetero.hbm.num_stacks = user_set_hbm_stacks ? hbm_stacks_override : scfg.gpu.default_hbm_stacks;
   scfg.hetero.hbm.bw_gbps_per_stack = scfg.gpu.hbm_bw_gbps_per_stack;
   // For Dense models, weights ARE dense weights -> default to placing them in HBF unless overridden

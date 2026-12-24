@@ -60,7 +60,8 @@ enum class TensorRegion : uint8_t {
   DENSE_WEIGHTS = 0,
   EXPERT_WEIGHTS = 1,
   KV_CACHE = 2,
-  ACTIVATION = 3
+  ACTIVATION = 3,
+  ENGRAM_TABLE = 4
 };
 
 struct HbmConfig {
@@ -87,6 +88,7 @@ struct HeteroConfig {
   bool place_dense_in_hbf = false;
   bool place_experts_in_hbf = true;
   bool place_kv_in_hbf = false;
+  bool place_engram_in_hbf = true;
 
   // Paradigm 2 (Virtual Memory Paging) parameters
   uint32_t page_size_bytes = 4096;        // Paging granularity: 4 KiB, 64 KiB, 2 MiB
@@ -514,6 +516,7 @@ class HeteroMemMgr {
       case TensorRegion::DENSE_WEIGHTS:  return m_cfg.place_dense_in_hbf;
       case TensorRegion::EXPERT_WEIGHTS: return m_cfg.place_experts_in_hbf;
       case TensorRegion::KV_CACHE:       return m_cfg.place_kv_in_hbf;
+      case TensorRegion::ENGRAM_TABLE:   return m_cfg.place_engram_in_hbf;
       case TensorRegion::ACTIVATION:     return false;
     }
     return false;
